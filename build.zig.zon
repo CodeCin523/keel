@@ -1,0 +1,10 @@
+.{
+    .name = .keel,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "src",
+        "build.zig",
+        "build.zig.zon"},
+    .fingerprint = 0xdff1144414c852a9,
+}

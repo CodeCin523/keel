@@ -1,0 +1,325 @@
+#ifndef KEEL_ABI_H
+#define KEEL_ABI_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+#  define KEEL_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+extern "C" {
+#else
+#  define KEEL_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+KEEL_STATIC_ASSERT(sizeof(void *) == 8, "Keel supports 64-bit targets only");
+KEEL_STATIC_ASSERT(sizeof(double) == 8, "Keel requires 64-bit double");
+
+
+/* ################################################################################ */
+/* # VERSION                                                                      # */
+/* ################################################################################ */
+
+typedef struct {
+    /* major : 10 bits | minor : 10 bits | patch : 12 bits */
+    uint32_t _v;
+} KeelVersion;
+
+#define KEEL_VERSION_MAJOR_MASK  0x3FFu
+#define KEEL_VERSION_MAJOR_SHIFT 22
+#define KEEL_VERSION_MINOR_MASK  0x3FFu
+#define KEEL_VERSION_MINOR_SHIFT 12
+#define KEEL_VERSION_PATCH_MASK  0xFFFu
+#define KEEL_VERSION_PATCH_SHIFT 0
+
+#define KEEL_ABI_VERSION 0x1000 // 0.1.0
+
+static inline uint8_t keel_version_fits(uint32_t major, uint32_t minor, uint32_t patch) {
+    return major <= KEEL_VERSION_MAJOR_MASK && minor <= KEEL_VERSION_MINOR_MASK && patch <= KEEL_VERSION_PATCH_MASK;
+}
+static inline uint8_t keel_version_satisfies(KeelVersion have, KeelVersion want) {
+    uint32_t major = (have._v >> KEEL_VERSION_MAJOR_SHIFT) & KEEL_VERSION_MAJOR_MASK;
+    if (major != ((want._v >> KEEL_VERSION_MAJOR_SHIFT) & KEEL_VERSION_MAJOR_MASK)) return 0;
+    if (major == 0 && ((have._v >> KEEL_VERSION_MINOR_SHIFT) & KEEL_VERSION_MINOR_MASK) != ((want._v >> KEEL_VERSION_MINOR_SHIFT) & KEEL_VERSION_MINOR_MASK)) return 0;
+    return (have._v & (KEEL_VERSION_MINOR_MASK | KEEL_VERSION_PATCH_MASK)) >= (want._v & (KEEL_VERSION_MINOR_MASK | KEEL_VERSION_PATCH_MASK));
+}
+
+
+/* ################################################################################ */
+/* # NAME && SLICE                                                                # */
+/* ################################################################################ */
+
+/* UTF-8, not necessarily NUL-terminated */
+typedef struct {
+    const char *ptr;
+    uint64_t len;
+} KeelName;
+
+/* layout-identical to KeelName; a CHAR slice field holds one of these */
+typedef struct {
+    void    *ptr;
+    uint64_t len;   /* element count, not bytes */
+} KeelSlice;
+
+static inline uint8_t keel_name_eq(KeelName a, KeelName b) {
+    if (a.len != b.len) return 0;
+    for (uint64_t i = 0; i < a.len; i++) if (a.ptr[i] != b.ptr[i]) return 0;
+    return 1;
+}
+
+
+/* ################################################################################ */
+/* # IDs                                                                          # */
+/* ################################################################################ */
+
+typedef struct { uint16_t _sid; } KeelServerId;
+typedef struct { uint16_t _sid, _aid; } KeelActionId;
+
+#define KEEL_SERVER_ID_INVALID 0xFFFF
+#define KEEL_ACTION_ID_INVALID 0xFFFF
+
+static inline uint8_t keel_server_id_valid(KeelServerId sid) {
+    return sid._sid != KEEL_SERVER_ID_INVALID;
+}
+static inline uint8_t keel_action_id_valid(KeelActionId aid) {
+    return aid._sid != KEEL_SERVER_ID_INVALID && aid._aid != KEEL_ACTION_ID_INVALID;
+}
+
+
+/* ################################################################################ */
+/* # OUTCOME                                                                      # */
+/* ################################################################################ */
+
+typedef uint32_t KeelOutcome;
+#define KEEL_OUTCOME_OK 0u
+#define KEEL_OUTCOME_NOT_FOUND 1u
+#define KEEL_OUTCOME_TYPE_MISMATCH 2u
+#define KEEL_OUTCOME_INVALID_ARG 3u
+#define KEEL_OUTCOME_INVALID_RET 4u
+#define KEEL_OUTCOME_BAD_STATE 5u
+#define KEEL_OUTCOME_DUPLICATE 6u
+#define KEEL_OUTCOME_VERSION 7u
+#define KEEL_OUTCOME_OUT_OF_MEMORY 8u
+#define KEEL_OUTCOME_UNSUPPORTED 9u
+#define KEEL_OUTCOME_NOT_ALIVE 10u
+#define KEEL_OUTCOME_VALUE_RANGE 11u
+#define KEEL_OUTCOME_STALE 12u
+#define KEEL_OUTCOME_WRONG_THREAD 13u
+#define KEEL_OUTCOME_USER_BASE 0x10000u /* server-defined codes start here; named per server */
+
+static inline uint8_t keel_outcome_is_ok(KeelOutcome o) { return o == KEEL_OUTCOME_OK; }
+static inline uint8_t keel_outcome_is_user(KeelOutcome o) { return o >= KEEL_OUTCOME_USER_BASE; }
+
+
+/* ################################################################################ */
+/* # CONSTANTS                                                                      # */
+/* ################################################################################ */
+
+typedef uint32_t KeelFieldKind;
+#define KEEL_FIELD_KIND_BOOL 1u
+#define KEEL_FIELD_KIND_UINT 2u
+#define KEEL_FIELD_KIND_SINT 3u
+#define KEEL_FIELD_KIND_FLOAT 4u
+#define KEEL_FIELD_KIND_CHAR 5u
+#define KEEL_FIELD_KIND_OPAQUE 6u
+
+typedef uint32_t KeelFieldShape;
+#define KEEL_FIELD_SHAPE_INLINE 0u
+#define KEEL_FIELD_SHAPE_POINTER 1u
+#define KEEL_FIELD_SHAPE_SLICE 2u
+
+typedef uint32_t KeelActionFlags;
+#define KEEL_ACTION_FLAG_READONLY 0x1u
+#define KEEL_ACTION_FLAG_LIFECYCLE 0x2u
+#define KEEL_ACTION_FLAG_MAIN_THREAD 0x3u
+
+typedef uint32_t KeelServerFlags;
+#define KEEL_SERVER_FLAG_PINNED 0x1u
+
+typedef uint32_t KeelValueKind;
+#define KEEL_VALUE_KIND_BOOL 1u
+#define KEEL_VALUE_KIND_I64 2u
+#define KEEL_VALUE_KIND_U64 3u
+#define KEEL_VALUE_KIND_F64 4u
+#define KEEL_VALUE_KIND_STR 5u
+
+
+/* ################################################################################ */
+/* # STRUCT TYPES                                                                 # */
+/* ################################################################################ */
+
+typedef struct {
+    KeelName name;
+    uint64_t offset;
+    uint64_t size;
+    uint64_t count;
+    KeelFieldKind kind;
+    KeelFieldShape shape;
+} KeelField;
+
+typedef struct {
+    KeelName name;
+    uint64_t size;
+    uint64_t align;
+    const KeelField *fields;
+    uint32_t field_count;
+} KeelStruct;
+
+static inline uint64_t keel_field_footprint(const KeelField *f) {
+    if (f->shape == KEEL_FIELD_SHAPE_SLICE) return sizeof(KeelSlice);
+    if (f->shape == KEEL_FIELD_SHAPE_POINTER) return sizeof(void *);
+    return f->size * f->count;
+}
+
+
+/* ################################################################################ */
+/* # STRUCT HASH                                                                  # */
+/* ################################################################################ */
+
+typedef struct { uint64_t _h; } KeelStructHash;
+
+#define KEEL_HASH_DOMAIN     0x4B45454Cu
+#define KEEL_IMPL_FNV_OFFSET 0xCBF29CE484222325ull
+#define KEEL_IMPL_FNV_PRIME  0x100000001B3ull
+
+static inline uint64_t keel_impl_fnv(uint64_t h, uint64_t v, unsigned nbytes) {
+    for (unsigned i = 0; i < nbytes; i++) {
+        h ^= (uint8_t)(v >> (8u * i));
+        h *= KEEL_IMPL_FNV_PRIME;
+    }
+    return h;
+}
+
+static inline uint64_t keel_impl_fnv_name(uint64_t h, KeelName n) {
+    h = keel_impl_fnv(h, n.len, 8);
+    for (uint64_t i = 0; i < n.len; i++) {
+        h ^= (uint8_t)n.ptr[i];
+        h *= KEEL_IMPL_FNV_PRIME;
+    }
+    return h;
+}
+
+static inline KeelStructHash keel_struct_hash(const KeelStruct *t) {
+    KeelStructHash out{0};
+    if (!t) return out;
+    uint64_t h = KEEL_IMPL_FNV_OFFSET;
+    h = keel_impl_fnv(h, KEEL_HASH_DOMAIN, 4);
+    h = keel_impl_fnv(h, t->size, 8);
+    h = keel_impl_fnv(h, t->align, 8);
+    h = keel_impl_fnv(h, t->field_count, 4);
+    for (uint32_t i = 0; i < t->field_count; i++) {
+        const KeelField *f = &t->fields[i];
+        h = keel_impl_fnv_name(h, f->name);
+        h = keel_impl_fnv(h, f->offset, 8);
+        h = keel_impl_fnv(h, f->size, 8);
+        h = keel_impl_fnv(h, f->count, 4);
+        h = keel_impl_fnv(h, f->kind, 4);
+        h = keel_impl_fnv(h, f->shape, 4);
+    }
+    out._h = h ? h : 1;
+    return out;
+}
+
+
+/* ################################################################################ */
+/* # PACKAGE                                                                      # */
+/* ################################################################################ */
+
+typedef struct KeelRuntime KeelRuntime;
+typedef struct KeelArena KeelArena;
+
+typedef void (*KeelServerDeinitFn)(void *state, KeelRuntime *rt);
+typedef void (*KeelServerPatchFn)(void *state, KeelRuntime *rt);
+typedef KeelOutcome (*KeelActionFn)(void *state, const KeelRuntime *rt, const void *arg, void *ret);
+ 
+typedef struct {
+    KeelName server;
+    KeelVersion want;
+} KeelDependency;
+
+typedef struct {
+    KeelName name;
+    KeelActionFlags flags;
+    const KeelStruct *arg;
+    const void *arg_default;
+    const KeelStruct *ret;
+    KeelActionFn fn;
+} KeelActionManifest;
+
+typedef struct {
+    KeelName name;
+    KeelVersion version;
+    KeelServerFlags flags;
+    const KeelStruct *state;
+    const void *state_default;
+    KeelServerDeinitFn deinit;
+    KeelServerPatchFn patch;
+    const KeelActionManifest *actions;
+    uint32_t action_count;
+    const KeelDependency *dependencies;
+    uint32_t dependency_count;
+} KeelServerManifest;
+
+typedef struct {
+    KeelVersion abi;
+    KeelName name;
+    KeelVersion version;
+    const KeelDependency *dependencies;
+    uint32_t dependency_count;
+} KeelPackageManifest;
+
+
+/* ################################################################################ */
+/* # EXPORT                                                                       # */
+/* ################################################################################ */
+
+#define KEEL_EXPORT_SYMBOL_PACKAGE "keel_package"
+#define KEEL_EXPORT_SYMBOL_BUILD "keel_build"
+
+#ifdef __cplusplus
+#  define KEEL_IMPL_EXTERN_C extern "C"
+#else
+#  define KEEL_IMPL_EXTERN_C
+#endif
+
+#if defined(_WIN32)
+#  define KEEL_EXPORT KEEL_IMPL_EXTERN_C __declspec(dllexport)
+#else
+#  define KEEL_EXPORT KEEL_IMPL_EXTERN_C __attribute__((visibility("default")))
+#endif
+
+
+/* ################################################################################ */
+/* # RUNTIME IR                                                                   # */
+/* ################################################################################ */
+
+typedef struct {
+    KeelValueKind kind;
+    union { uint8_t b; int64_t i; uint64_t u; double f; KeelName s; } v;
+} KeelScalar;
+
+typedef struct {
+    KeelName path;
+    const KeelScalar *values;
+    uint64_t value_count;
+} KeelArg;
+
+typedef struct {
+    const KeelArg *args;
+    uint32_t arg_count;
+} KeelArgList;
+
+
+/* ################################################################################ */
+/* # RUNTIME && BUILDER                                                           # */
+/* ################################################################################ */
+
+
+
+
+
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* KEEL_ABI_H */
