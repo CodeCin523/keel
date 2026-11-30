@@ -35,7 +35,7 @@ typedef struct {
     ((((uint32_t)(maj)) & KEEL_VERSION_MAJOR_MASK) << KEEL_VERSION_MAJOR_SHIFT) | \
     ((((uint32_t)(min)) & KEEL_VERSION_MINOR_MASK) << KEEL_VERSION_MINOR_SHIFT) | \
     ((((uint32_t)(pat)) & KEEL_VERSION_PATCH_MASK) << KEEL_VERSION_PATCH_SHIFT) }
-#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(1,0,0)
+#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(2,0,0)
 
 static inline uint8_t keel_version_fits(uint32_t major, uint32_t minor, uint32_t patch) {
     return major <= KEEL_VERSION_MAJOR_MASK && minor <= KEEL_VERSION_MINOR_MASK && patch <= KEEL_VERSION_PATCH_MASK;
@@ -119,12 +119,12 @@ static inline uint8_t keel_outcome_is_user(KeelOutcome o) { return o >= KEEL_OUT
 /* ################################################################################ */
 
 typedef uint32_t KeelFieldKind;
-#define KEEL_FIELD_KIND_BOOL 1u
-#define KEEL_FIELD_KIND_UINT 2u
-#define KEEL_FIELD_KIND_SINT 3u
-#define KEEL_FIELD_KIND_FLOAT 4u
-#define KEEL_FIELD_KIND_TEXT 5u
-#define KEEL_FIELD_KIND_OPAQUE 6u
+#define KEEL_FIELD_KIND_BOOL 0u
+#define KEEL_FIELD_KIND_UINT 1u
+#define KEEL_FIELD_KIND_SINT 2u
+#define KEEL_FIELD_KIND_FLOAT 3u
+#define KEEL_FIELD_KIND_TEXT 4u
+#define KEEL_FIELD_KIND_OPAQUE 5u
 
 typedef uint32_t KeelFieldShape;
 #define KEEL_FIELD_SHAPE_INLINE 0u
@@ -140,11 +140,11 @@ typedef uint32_t KeelServerFlags;
 #define KEEL_SERVER_FLAG_PINNED 0x1u
 
 typedef uint32_t KeelValueKind;
-#define KEEL_VALUE_KIND_BOOL 1u
-#define KEEL_VALUE_KIND_I64 2u
-#define KEEL_VALUE_KIND_U64 3u
-#define KEEL_VALUE_KIND_F64 4u
-#define KEEL_VALUE_KIND_STR 5u
+#define KEEL_VALUE_KIND_BOOL 0u
+#define KEEL_VALUE_KIND_I64 1u
+#define KEEL_VALUE_KIND_U64 2u
+#define KEEL_VALUE_KIND_F64 3u
+#define KEEL_VALUE_KIND_STR 4u
 
 
 /* ################################################################################ */
@@ -215,7 +215,7 @@ static inline KeelStructHash keel_struct_hash(const KeelStruct *t) {
         h = keel_impl_fnv_name(h, f->name);
         h = keel_impl_fnv(h, f->offset, 8);
         h = keel_impl_fnv(h, f->size, 8);
-        h = keel_impl_fnv(h, f->count, 4);
+        h = keel_impl_fnv(h, f->count, 8);
         h = keel_impl_fnv(h, f->kind, 4);
         h = keel_impl_fnv(h, f->shape, 4);
     }
@@ -231,8 +231,8 @@ static inline KeelStructHash keel_struct_hash(const KeelStruct *t) {
 typedef struct KeelRuntime KeelRuntime;
 typedef struct KeelBuilder KeelBuilder;
 
-typedef void (*KeelServerDeinitFn)(void *state, KeelRuntime *rt);
-typedef void (*KeelServerPatchFn)(void *state, KeelRuntime *rt);
+typedef void (*KeelServerDeinitFn)(void *state, const KeelRuntime *rt);
+typedef void (*KeelServerPatchFn)(void *state, const KeelRuntime *rt);
 typedef KeelOutcome (*KeelActionFn)(void *state, const KeelRuntime *rt, const void *arg, void *ret);
 
 typedef struct {
@@ -276,8 +276,13 @@ typedef struct {
 /* # EXPORT                                                                       # */
 /* ################################################################################ */
 
+/* A package exports exactly these two symbols:
+ *   KEEL_EXPORT const KeelPackageManifest keel_package; (data symbol)
+ *   KEEL_EXPORT KeelOutcome keel_build(const KeelBuilder *b); (type KeelBuildFn) */
 #define KEEL_EXPORT_SYMBOL_PACKAGE "keel_package"
 #define KEEL_EXPORT_SYMBOL_BUILD "keel_build"
+
+typedef KeelOutcome (*KeelBuildFn)(const KeelBuilder *b);
 
 #ifdef __cplusplus
 #  define KEEL_IMPL_EXTERN_C extern "C"
@@ -317,28 +322,28 @@ typedef struct {
 /* # RUNTIME && BUILDER                                                           # */
 /* ################################################################################ */
 
-typedef KeelOutcome (*KeelFindServerFn)(KeelRuntime *rt, KeelName name, KeelServerId *out);
-typedef KeelOutcome (*KeelFindActionFn)(KeelRuntime *rt, KeelServerId server, KeelName name, KeelActionId *out);
+typedef KeelOutcome (*KeelFindServerFn)(const KeelRuntime *rt, KeelName name, KeelServerId *out);
+typedef KeelOutcome (*KeelFindActionFn)(const KeelRuntime *rt, KeelServerId server, KeelName name, KeelActionId *out);
 
-typedef KeelOutcome (*KeelServerWriteFn)(KeelRuntime *rt, KeelServerId server, KeelStructHash state, void **out);
-typedef KeelOutcome (*KeelServerReadFn)(KeelRuntime *rt, KeelServerId server, KeelStructHash state, const void **out);
-typedef KeelOutcome (*KeelActionImplFn)(KeelRuntime *rt, KeelActionId action, KeelStructHash arg_hash, KeelStructHash ret_hash, KeelActionFn *out);
+typedef KeelOutcome (*KeelServerWriteFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, void **out);
+typedef KeelOutcome (*KeelServerReadFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, const void **out);
+typedef KeelOutcome (*KeelActionImplFn)(const KeelRuntime *rt, KeelActionId action, KeelStructHash arg_hash, KeelStructHash ret_hash, KeelActionFn *out);
 
-typedef KeelOutcome (*KeelCallPtrFn)(KeelRuntime *rt, KeelActionId action,
+typedef KeelOutcome (*KeelCallPtrFn)(const KeelRuntime *rt, KeelActionId action,
     KeelStructHash arg_hash, const void *arg,
     KeelStructHash ret_hash, void *ret);
-typedef KeelOutcome (*KeelCallIrFn)(KeelRuntime *rt, KeelActionId action,
+typedef KeelOutcome (*KeelCallIrFn)(const KeelRuntime *rt, KeelActionId action,
     const KeelArgList *args,
     KeelArgList *rets);
 
-typedef KeelOutcome (*KeelAllocFn)(KeelRuntime *rt, uint64_t size, uint64_t align, void **out);
-typedef void (*KeelFreeFn)(KeelRuntime *rt, void *ptr, uint64_t size, uint64_t align);
-typedef KeelOutcome (*KeelScratchPushFn)(KeelRuntime *rt, uint64_t size, uint64_t align, void **out);
-typedef uint64_t (*KeelScratchMarkFn)(KeelRuntime *rt);
-typedef void (*KeelScratchRestoreFn)(KeelRuntime *rt, uint64_t mark);
+typedef KeelOutcome (*KeelAllocFn)(const KeelRuntime *rt, uint64_t size, uint64_t align, void **out);
+typedef void (*KeelFreeFn)(const KeelRuntime *rt, void *ptr, uint64_t size, uint64_t align);
+typedef KeelOutcome (*KeelScratchPushFn)(const KeelRuntime *rt, uint64_t size, uint64_t align, void **out);
+typedef uint64_t (*KeelScratchMarkFn)(const KeelRuntime *rt);
+typedef void (*KeelScratchRestoreFn)(const KeelRuntime *rt, uint64_t mark);
 
-typedef void (*KeelSetErrorFn)(KeelRuntime *rt, KeelName message);
-typedef KeelName (*KeelLastErrorFn)(KeelRuntime *rt);
+typedef void (*KeelSetErrorFn)(const KeelRuntime *rt, KeelName message);
+typedef KeelName (*KeelLastErrorFn)(const KeelRuntime *rt);
 
 struct KeelRuntime {
     KeelVersion abi;
@@ -364,9 +369,9 @@ struct KeelRuntime {
     KeelLastErrorFn last_error;
 };
 
-typedef KeelOutcome (*KeelRegisterServerFn)(KeelBuilder *b, const KeelServerManifest *m);
-// later : typedef KeelOutcome (*KeelOverwriteServerFn)(KeelBuilder *b, const KeelServerManifest *m);
-// maybe? : typedef KeelOutcome (*KeelOverwriteActionFn)(KeelBuilder *b, const KeelDependency server, const KeelActionManifest *m);
+typedef KeelOutcome (*KeelRegisterServerFn)(const KeelBuilder *b, const KeelServerManifest *m);
+// later : typedef KeelOutcome (*KeelOverwriteServerFn)(const KeelBuilder *b, const KeelServerManifest *m);
+// maybe? : typedef KeelOutcome (*KeelOverwriteActionFn)(const KeelBuilder *b, const KeelDependency server, const KeelActionManifest *m);
 
 struct KeelBuilder {
     KeelVersion abi;
