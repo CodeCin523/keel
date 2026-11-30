@@ -35,7 +35,7 @@ typedef struct {
     ((((uint32_t)(maj)) & KEEL_VERSION_MAJOR_MASK) << KEEL_VERSION_MAJOR_SHIFT) | \
     ((((uint32_t)(min)) & KEEL_VERSION_MINOR_MASK) << KEEL_VERSION_MINOR_SHIFT) | \
     ((((uint32_t)(pat)) & KEEL_VERSION_PATCH_MASK) << KEEL_VERSION_PATCH_SHIFT) }
-#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(2,0,0)
+#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(3,0,0)
 
 static inline uint8_t keel_version_fits(uint32_t major, uint32_t minor, uint32_t patch) {
     return major <= KEEL_VERSION_MAJOR_MASK && minor <= KEEL_VERSION_MINOR_MASK && patch <= KEEL_VERSION_PATCH_MASK;
@@ -58,7 +58,7 @@ typedef struct {
     uint64_t len;
 } KeelName;
 
-/* layout-identical to KeelName; a TEXT slice field holds one of these */
+/* layout-identical to KeelName. Not used for TEXT: a TEXT field with SLICE shape holds a KeelName */
 typedef struct {
     void    *ptr;
     uint64_t len;   /* element count, not bytes */
@@ -115,7 +115,7 @@ static inline uint8_t keel_outcome_is_user(KeelOutcome o) { return o >= KEEL_OUT
 
 
 /* ################################################################################ */
-/* # CONSTANTS                                                                      # */
+/* # CONSTANTS                                                                    # */
 /* ################################################################################ */
 
 typedef uint32_t KeelFieldKind;
@@ -165,7 +165,7 @@ typedef struct {
     uint64_t size;
     uint64_t align;
     const KeelField *fields;
-    uint32_t field_count;
+    uint64_t field_count;
 } KeelStruct;
 
 static inline uint64_t keel_field_footprint(const KeelField *f) {
@@ -209,8 +209,8 @@ static inline KeelStructHash keel_struct_hash(const KeelStruct *t) {
     h = keel_impl_fnv(h, KEEL_HASH_DOMAIN, 4);
     h = keel_impl_fnv(h, t->size, 8);
     h = keel_impl_fnv(h, t->align, 8);
-    h = keel_impl_fnv(h, t->field_count, 4);
-    for (uint32_t i = 0; i < t->field_count; i++) {
+    h = keel_impl_fnv(h, t->field_count, 8);
+    for (uint64_t i = 0; i < t->field_count; i++) {
         const KeelField *f = &t->fields[i];
         h = keel_impl_fnv_name(h, f->name);
         h = keel_impl_fnv(h, f->offset, 8);
@@ -258,9 +258,9 @@ typedef struct {
     KeelServerDeinitFn deinit;
     KeelServerPatchFn patch;
     const KeelActionManifest *actions;
-    uint32_t action_count;
+    uint64_t action_count;
     const KeelDependency *dependencies;
-    uint32_t dependency_count;
+    uint64_t dependency_count;
 } KeelServerManifest;
 
 typedef struct {
@@ -268,7 +268,7 @@ typedef struct {
     KeelName name;
     KeelVersion version;
     const KeelDependency *dependencies;
-    uint32_t dependency_count;
+    uint64_t dependency_count;
 } KeelPackageManifest;
 
 
@@ -314,7 +314,7 @@ typedef struct {
 
 typedef struct {
     const KeelArg *args;
-    uint32_t arg_count;
+    uint64_t arg_count;
 } KeelArgList;
 
 
