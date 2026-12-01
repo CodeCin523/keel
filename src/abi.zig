@@ -179,7 +179,7 @@ pub const Outcome = enum(u32) {
     not_found = 1,
     type_mismatch = 2,
     invalid_arg = 3,
-    invalid_ret = 4,
+    invalid_ret = 4, // will probably depricate it.
     bad_state = 5,
     duplicate = 6,
     version = 7,
@@ -425,9 +425,7 @@ pub const Arg = extern struct {
     path: Name,
     values: ConstSlice(Scalar),
 };
-pub const ArgList = extern struct {
-    args: ConstSlice(Arg),
-};
+pub const ArgList = ConstSlice(Arg);
 
 
 // ################################################################################ //
