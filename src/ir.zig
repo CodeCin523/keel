@@ -1,0 +1,371 @@
+const std = @import("std");
+const abi = @import("abi.zig");
+
+
+// ################################################################################ //
+// # VALIDATE                                                                     # //
+// ################################################################################ //
+
+pub fn validate(s: *const abi.Struct) abi.Error!void {
+    if(!s.name.isValid() or !s.fields.isValid()) return error.InvalidArg;
+    if(s.alignment == 0 or s.alignment & (s.alignment - 1) != 0) return error.InvalidArg;
+
+    const fields = s.fields.items();
+    for (fields, 0..) |f, i| {
+        if(!f.name.isValid() or f.name.len == 0) return error.InvalidArg;
+        for (fields[0..i]) |g| {
+            if(g.name.eql(f.name)) return error.Duplicate;
+        }
+
+        switch(f.kind) {
+            .bool, .uint, .sint, .float, .text, .@"opaque" => {},
+            _ => return error.Unsupported,
+        }
+        switch(f.shape) {
+            .@"inline", .pointer, .slice => {},
+            _ => return error.Unsupported,
+        }
+
+        if(f.shape == .@"inline") {
+            if(f.count == 0) return error.InvalidArg;
+            const size_ok = switch(f.kind) {
+                .bool, .text => f.size == 1,
+                .uint, .sint => f.size == 1 or f.size == 2 or f.size == 4 or f.size == 8,
+                .float => f.size == 4 or f.size == 8,
+                else => true,
+            };
+            if(!size_ok) return error.InvalidArg;
+        }
+
+        const footprint = f.footprint() orelse return error.InvalidArg;
+        const end = std.math.add(u64, f.offset, footprint) catch return error.InvalidArg;
+        if(end > s.size) return error.InvalidArg;
+    }
+}
+
+
+// ################################################################################ //
+// # DECODE                                                                       # //
+// ################################################################################ //
+
+/// `out` already holds the defaults; absent fields and trailing array elements keep them.
+pub fn decode(s: *const abi.Struct, args: abi.ArgList, out: []u8) abi.Error!void {
+    if(out.len != s.size or !args.isValid()) return error.InvalidArg;
+
+    const list = args.items();
+    for (list, 0..) |arg, i| {
+        if(!arg.path.isValid() or !arg.values.isValid()) return error.InvalidArg;
+        for (list[0..i]) |prev| {
+            if(prev.path.eql(arg.path)) return error.Duplicate;
+        }
+        const f = findField(s, arg.path) orelse return error.NotFound;
+        try writeField(f, arg.values.items(), out[f.offset..]);
+    }
+}
+
+fn writeField(f: *const abi.Field, values: []const abi.Scalar, dst: []u8) abi.Error!void {
+    if(f.kind == .@"opaque") return error.Unsupported;
+
+    switch(f.shape) {
+        .pointer => store(u64, dst, (try single(values, .u64)).v.u),
+        .slice => {
+            const s = (try single(values, .str)).v.s;
+            if(!s.isValid()) return error.InvalidArg;
+            store(abi.Name, dst, s);
+        },
+        .@"inline" => {
+            if(f.kind == .text) {
+                const text = (try single(values, .str)).v.s;
+                if(!text.isValid()) return error.InvalidArg;
+                const bytes = text.slice();
+                if(bytes.len > f.count) return error.ValueRange;
+                @memcpy(dst[0..bytes.len], bytes);
+                @memset(dst[bytes.len..f.count], 0);
+                return;
+            }
+            if(values.len == 0) return error.InvalidArg;
+            if(values.len > f.count) return error.ValueRange;
+            for (values, 0..) |v, i| try writeScalar(f.kind, f.size, v, dst[i * f.size ..]);
+        },
+        _ => return error.Unsupported,
+    }
+}
+
+fn writeScalar(kind: abi.FieldKind, size: u64, v: abi.Scalar, dst: []u8) abi.Error!void {
+    switch(kind) {
+        .bool => {
+            if(v.kind != .bool) return error.TypeMismatch;
+            dst[0] = v.v.b;
+        },
+        .uint, .sint => switch(v.kind) {
+            .u64 => try writeInt(kind == .sint, size, dst, v.v.u),
+            .i64 => try writeInt(kind == .sint, size, dst, v.v.i),
+            else => return error.TypeMismatch,
+        },
+        .float => {
+            if(v.kind != .f64) return error.TypeMismatch;
+            if(size == 8) return store(f64, dst, v.v.f);
+            if(std.math.isFinite(v.v.f) and @abs(v.v.f) > std.math.floatMax(f32)) return error.ValueRange;
+            store(f32, dst, @floatCast(v.v.f));
+        },
+        else => return error.Unsupported,
+    }
+}
+
+fn writeInt(signed: bool, size: u64, dst: []u8, v: anytype) abi.Error!void {
+    switch(size) {
+        1 => if(signed) try castStore(i8, dst, v) else try castStore(u8, dst, v),
+        2 => if(signed) try castStore(i16, dst, v) else try castStore(u16, dst, v),
+        4 => if(signed) try castStore(i32, dst, v) else try castStore(u32, dst, v),
+        8 => if(signed) try castStore(i64, dst, v) else try castStore(u64, dst, v),
+        else => unreachable,
+    }
+}
+
+fn castStore(comptime T: type, dst: []u8, v: anytype) abi.Error!void {
+    store(T, dst, std.math.cast(T, v) orelse return error.ValueRange);
+}
+
+fn single(values: []const abi.Scalar, kind: abi.ValueKind) abi.Error!abi.Scalar {
+    if(values.len != 1) return error.InvalidArg;
+    if(values[0].kind != kind) return error.TypeMismatch;
+    return values[0];
+}
+
+
+// ################################################################################ //
+// # ENCODE                                                                       # //
+// ################################################################################ //
+
+/// Everything returned lives in `scratch`. OPAQUE fields are skipped.
+pub fn encode(s: *const abi.Struct, bytes: []const u8, scratch: std.mem.Allocator) abi.Error!abi.ArgList {
+    if(bytes.len != s.size) return error.InvalidArg;
+
+    const fields = s.fields.items();
+    var n: usize = 0;
+    for (fields) |f| {
+        if(f.kind != .@"opaque") n += 1;
+    }
+
+    const args = try scratch.alloc(abi.Arg, n);
+    var i: usize = 0;
+    for (fields) |*f| {
+        if(f.kind == .@"opaque") continue;
+        args[i] = .{.path = f.name, .values = .from(try readField(f, bytes[f.offset..], scratch))};
+        i += 1;
+    }
+    return .from(args);
+}
+
+fn readField(f: *const abi.Field, src: []const u8, scratch: std.mem.Allocator) abi.Error![]const abi.Scalar {
+    switch(f.shape) {
+        .pointer => return one(scratch, .fromU64(load(u64, src))),
+        .slice => return one(scratch, .fromStr(load(abi.Name, src))),
+        .@"inline" => {
+            if(f.kind == .text) {
+                const buf = src[0..f.count];
+                const len = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+                return one(scratch, .fromStr(.from(try scratch.dupe(u8, buf[0..len]))));
+            }
+            const values = try scratch.alloc(abi.Scalar, f.count);
+            for (values, 0..) |*v, i| v.* = readScalar(f.kind, f.size, src[i * f.size ..]);
+            return values;
+        },
+        _ => return error.Unsupported,
+    }
+}
+
+fn readScalar(kind: abi.FieldKind, size: u64, src: []const u8) abi.Scalar {
+    return switch(kind) {
+        .bool => .{.kind = .bool, .v = .{.b = src[0]}},
+        .uint => .fromU64(switch(size) {
+            1 => load(u8, src),
+            2 => load(u16, src),
+            4 => load(u32, src),
+            else => load(u64, src),
+        }),
+        .sint => .fromI64(switch(size) {
+            1 => load(i8, src),
+            2 => load(i16, src),
+            4 => load(i32, src),
+            else => load(i64, src),
+        }),
+        .float => .fromF64(if(size == 4) load(f32, src) else load(f64, src)),
+        else => unreachable,
+    };
+}
+
+fn one(scratch: std.mem.Allocator, v: abi.Scalar) abi.Error![]const abi.Scalar {
+    const out = try scratch.alloc(abi.Scalar, 1);
+    out[0] = v;
+    return out;
+}
+
+
+// ################################################################################ //
+// # UTILS                                                                        # //
+// ################################################################################ //
+
+fn findField(s: *const abi.Struct, name: abi.Name) ?*const abi.Field {
+    for (s.fields.items()) |*f| {
+        if(f.name.eql(name)) return f;
+    }
+    return null;
+}
+
+fn store(comptime T: type, dst: []u8, v: T) void {
+    std.debug.assert(dst.len >= @sizeOf(T));
+    @as(*align(1) T, @ptrCast(dst.ptr)).* = v;
+}
+
+fn load(comptime T: type, src: []const u8) T {
+    std.debug.assert(src.len >= @sizeOf(T));
+    return @as(*align(1) const T, @ptrCast(src.ptr)).*;
+}
+
+
+// ################################################################################ //
+// # TESTS                                                                        # //
+// ################################################################################ //
+
+const testing = std.testing;
+
+const Sample = extern struct {
+    flag: u8 = 1,
+    small: u16 = 7,
+    neg: i32 = -5,
+    ratio: f32 = 0.5,
+    big: f64 = 2.0,
+    name: [8]u8 = "hello\x00\x00\x00".*,
+    arr: [3]u32 = .{10, 20, 30},
+    ptr: ?*u32 = null,
+    view: abi.Name = .empty,
+    blob: u64 = 0xDEAD,
+};
+
+fn sampleField(comptime name: []const u8, size: u64, count: u64, kind: abi.FieldKind, shape: abi.FieldShape) abi.Field {
+    return .{.name = .from(name), .offset = @offsetOf(Sample, name), .size = size, .count = count, .kind = kind, .shape = shape};
+}
+
+const sample_fields = [_]abi.Field{
+    sampleField("flag", 1, 1, .bool, .@"inline"),
+    sampleField("small", 2, 1, .uint, .@"inline"),
+    sampleField("neg", 4, 1, .sint, .@"inline"),
+    sampleField("ratio", 4, 1, .float, .@"inline"),
+    sampleField("big", 8, 1, .float, .@"inline"),
+    sampleField("name", 1, 8, .text, .@"inline"),
+    sampleField("arr", 4, 3, .uint, .@"inline"),
+    sampleField("ptr", 4, 1, .uint, .pointer),
+    sampleField("view", 1, 1, .text, .slice),
+    sampleField("blob", 8, 1, .@"opaque", .@"inline"),
+};
+
+fn sampleStruct(fields: []const abi.Field) abi.Struct {
+    return .{.name = .from("Sample"), .size = @sizeOf(Sample), .alignment = @alignOf(Sample), .fields = .from(fields)};
+}
+const sample = sampleStruct(&sample_fields);
+
+fn sampleArg(comptime path: []const u8, values: []const abi.Scalar) abi.Arg {
+    return .{.path = .from(path), .values = .from(values)};
+}
+
+fn decodeOne(t: *Sample, a: abi.Arg) abi.Error!void {
+    const list = [_]abi.Arg{a};
+    return decode(&sample, .from(&list), std.mem.asBytes(t));
+}
+
+test "validate" {
+    try validate(&sample);
+
+    var bad = sample_fields;
+    bad[1].size = 3;
+    try testing.expectError(error.InvalidArg, validate(&sampleStruct(&bad)));
+
+    bad = sample_fields;
+    bad[6].count = 100;
+    try testing.expectError(error.InvalidArg, validate(&sampleStruct(&bad)));
+
+    bad = sample_fields;
+    bad[2].name = .from("flag");
+    try testing.expectError(error.Duplicate, validate(&sampleStruct(&bad)));
+
+    bad = sample_fields;
+    bad[0].kind = @enumFromInt(99);
+    try testing.expectError(error.Unsupported, validate(&sampleStruct(&bad)));
+}
+
+test "decode" {
+    var x: u32 = 42;
+    const args = [_]abi.Arg{
+        sampleArg("flag", &.{.{.kind = .bool, .v = .{.b = 0}}}),
+        sampleArg("small", &.{.fromI64(300)}),
+        sampleArg("neg", &.{.fromU64(9)}),
+        sampleArg("big", &.{.fromF64(-1.25)}),
+        sampleArg("name", &.{.fromStr(.from("hi"))}),
+        sampleArg("arr", &.{.fromU64(1)}),
+        sampleArg("ptr", &.{.fromU64(@intFromPtr(&x))}),
+        sampleArg("view", &.{.fromStr(.from("borrowed"))}),
+    };
+    var t: Sample = .{};
+    try decode(&sample, .from(&args), std.mem.asBytes(&t));
+
+    try testing.expectEqual(@as(u8, 0), t.flag);
+    try testing.expectEqual(@as(u16, 300), t.small);
+    try testing.expectEqual(@as(i32, 9), t.neg);
+    try testing.expectEqual(@as(f32, 0.5), t.ratio);
+    try testing.expectEqual(@as(f64, -1.25), t.big);
+    try testing.expectEqualSlices(u8, "hi\x00\x00\x00\x00\x00\x00", &t.name);
+    try testing.expectEqualSlices(u32, &.{1, 20, 30}, &t.arr);
+    try testing.expectEqual(&x, t.ptr.?);
+    try testing.expectEqualStrings("borrowed", t.view.slice());
+    try testing.expectEqual(@as(u64, 0xDEAD), t.blob);
+}
+
+test "decode refusals" {
+    var t: Sample = .{};
+    try testing.expectError(error.ValueRange, decodeOne(&t, sampleArg("small", &.{.fromU64(70000)})));
+    try testing.expectError(error.ValueRange, decodeOne(&t, sampleArg("small", &.{.fromI64(-1)})));
+    try testing.expectError(error.ValueRange, decodeOne(&t, sampleArg("ratio", &.{.fromF64(1e300)})));
+    try testing.expectError(error.ValueRange, decodeOne(&t, sampleArg("name", &.{.fromStr(.from("too long!"))})));
+    try testing.expectError(error.ValueRange, decodeOne(&t, sampleArg("arr", &.{.fromU64(1), .fromU64(2), .fromU64(3), .fromU64(4)})));
+    try testing.expectError(error.TypeMismatch, decodeOne(&t, sampleArg("small", &.{.fromF64(1)})));
+    try testing.expectError(error.TypeMismatch, decodeOne(&t, sampleArg("flag", &.{.fromU64(1)})));
+    try testing.expectError(error.InvalidArg, decodeOne(&t, sampleArg("arr", &.{})));
+    try testing.expectError(error.NotFound, decodeOne(&t, sampleArg("nope", &.{.fromU64(1)})));
+    try testing.expectError(error.Unsupported, decodeOne(&t, sampleArg("blob", &.{.fromU64(1)})));
+
+    const dup = [_]abi.Arg{sampleArg("small", &.{.fromU64(1)}), sampleArg("small", &.{.fromU64(2)})};
+    try testing.expectError(error.Duplicate, decode(&sample, .from(&dup), std.mem.asBytes(&t)));
+}
+
+test "encode" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var x: u32 = 0;
+    const t: Sample = .{.ptr = &x, .view = .from("view")};
+    const list = (try encode(&sample, std.mem.asBytes(&t), arena.allocator())).items();
+
+    try testing.expectEqual(sample_fields.len - 1, list.len);
+    try testing.expectEqualStrings("flag", list[0].path.slice());
+    try testing.expectEqual(@as(u8, 1), list[0].values.items()[0].v.b);
+    try testing.expectEqual(@as(i64, -5), list[2].values.items()[0].v.i);
+    try testing.expectEqual(@as(f64, 0.5), list[3].values.items()[0].v.f);
+    try testing.expectEqualStrings("hello", list[5].values.items()[0].v.s.slice());
+    try testing.expectEqual(@as(usize, 3), list[6].values.len);
+    try testing.expectEqual(@as(u64, 30), list[6].values.items()[2].v.u);
+    try testing.expectEqual(@as(u64, @intFromPtr(&x)), list[7].values.items()[0].v.u);
+    try testing.expectEqual(t.view.ptr, list[8].values.items()[0].v.s.ptr);
+}
+
+test "round trip" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const src: Sample = .{.flag = 0, .small = 9, .neg = -100, .ratio = 4.0, .name = "keel\x00\x00\x00\x00".*, .arr = .{4, 5, 6}};
+    const ir = try encode(&sample, std.mem.asBytes(&src), arena.allocator());
+    var dst: Sample = .{};
+    try decode(&sample, ir, std.mem.asBytes(&dst));
+    dst.blob = src.blob;
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&src), std.mem.asBytes(&dst));
+}

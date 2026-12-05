@@ -14,7 +14,7 @@ pub const Version = packed struct(u32) {
     minor: u10,
     major: u10,
 
-    pub const abi: Version = .init(2,0,0);
+    pub const abi: Version = .init(3,0,0);
 
     pub fn init(major: u10, minor: u10, patch: u12) Version {
         return .{.major = major, .minor = minor, .patch = patch};
@@ -200,6 +200,62 @@ pub const Outcome = enum(u32) {
     pub fn isUser(o: Outcome) bool {
         return @intFromEnum(o) >= user_base;
     }
+
+    pub fn fromError(e: Error) Outcome {
+        return switch(e) {
+            error.NotFound => .not_found,
+            error.TypeMismatch => .type_mismatch,
+            error.InvalidArg => .invalid_arg,
+            error.InvalidRet => .invalid_ret,
+            error.BadState => .bad_state,
+            error.Duplicate => .duplicate,
+            error.Version => .version,
+            error.OutOfMemory => .out_of_memory,
+            error.Unsupported => .unsupported,
+            error.NotAlive => .not_alive,
+            error.ValueRange => .value_range,
+            error.Stale => .stale,
+            error.WrongThread => .wrong_thread,
+            error.User => @enumFromInt(user_base),
+        };
+    }
+
+    pub fn check(o: Outcome) Error!void {
+        return switch(o) {
+            .ok => {},
+            .not_found => error.NotFound,
+            .type_mismatch => error.TypeMismatch,
+            .invalid_arg => error.InvalidArg,
+            .invalid_ret => error.InvalidRet,
+            .bad_state => error.BadState,
+            .duplicate => error.Duplicate,
+            .version => error.Version,
+            .out_of_memory => error.OutOfMemory,
+            .unsupported => error.Unsupported,
+            .not_alive => error.NotAlive,
+            .value_range => error.ValueRange,
+            .stale => error.Stale,
+            .wrong_thread => error.WrongThread,
+            _ => if(o.isUser()) error.User else error.Unsupported,
+        };
+    }
+};
+
+pub const Error = error{
+    NotFound,
+    TypeMismatch,
+    InvalidArg,
+    InvalidRet,
+    BadState,
+    Duplicate,
+    Version,
+    OutOfMemory,
+    Unsupported,
+    NotAlive,
+    ValueRange,
+    Stale,
+    WrongThread,
+    User,
 };
 
 
@@ -268,7 +324,7 @@ pub const Field = extern struct {
 
     pub fn footprint(f: Field) ?u64 {
         return switch(f.shape) {
-            .slice => @sizeOf(Slice),
+            .slice => @sizeOf(Slice(anyopaque)),
             .pointer => @sizeOf(*anyopaque),
             else => std.math.mul(u64, f.size, f.count) catch null,
         };
@@ -527,6 +583,18 @@ test "name" {
     try std.testing.expect(Name.empty.eql(.from("")));
     try std.testing.expect(Name.from("abc").eql(.from("abc")));
     try std.testing.expect(!(Name{ .ptr = null, .len = 3 }).isValid());
+}
+
+test "outcome" {
+    try std.testing.expectEqual({}, Outcome.ok.check());
+    var code: u32 = 1;
+    while(code <= @intFromEnum(Outcome.wrong_thread)) : (code += 1) {
+        const o: Outcome = @enumFromInt(code);
+        try std.testing.expectEqual(o, Outcome.fromError(if(o.check()) |_| unreachable else |e| e));
+    }
+    try std.testing.expectError(error.User, @as(Outcome, @enumFromInt(Outcome.user_base + 7)).check());
+    try std.testing.expect(Outcome.fromError(error.User).isUser());
+    try std.testing.expectError(error.Unsupported, @as(Outcome, @enumFromInt(14)).check());
 }
 
 test "slice" {
