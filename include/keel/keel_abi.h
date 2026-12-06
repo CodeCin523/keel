@@ -330,7 +330,7 @@ typedef KeelOutcome (*KeelRuntimeDestroyFn)(const KeelRuntime *rt);
 typedef KeelOutcome (*KeelFindServerFn)(const KeelRuntime *rt, KeelName name, KeelServerId *out);
 typedef KeelOutcome (*KeelFindActionFn)(const KeelRuntime *rt, KeelServerId server, KeelName name, KeelActionId *out);
 
-typedef KeelOutcome (*KeelServerInfoFn)(const KeelRuntime *rt, KeelServerId server, const KeelStruct **state, KeelVersion *version, KeelServerFlags *flags);
+typedef KeelOutcome (*KeelServerInfoFn)(const KeelRuntime *rt, KeelServerId server, const KeelStruct **state, KeelVersion *version, KeelServerFlags *flags, uint8_t *alive);
 typedef KeelOutcome (*KeelActionInfoFn)(const KeelRuntime *rt, KeelActionId action, const KeelStruct **arg, const KeelStruct **ret, KeelActionFlags *flags);
 
 typedef KeelOutcome (*KeelServerWriteFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, void **out);

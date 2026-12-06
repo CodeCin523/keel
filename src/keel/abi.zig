@@ -490,7 +490,7 @@ pub const RuntimeDestroyFn = *const fn (rt: ?*const Runtime) callconv(.c) Outcom
 pub const FindServerFn = *const fn (rt: ?*const Runtime, name: Name, out: ?*ServerId) callconv(.c) Outcome;
 pub const FindActionFn = *const fn (rt: ?*const Runtime, server: ServerId, name: Name, out: ?*ActionId) callconv(.c) Outcome;
 
-pub const ServerInfoFn = *const fn (rt: ?*const Runtime, server: ServerId, state: ?*?*const Struct, version: ?*Version, flags: ?*ServerFlags) callconv(.c) Outcome;
+pub const ServerInfoFn = *const fn (rt: ?*const Runtime, server: ServerId, state: ?*?*const Struct, version: ?*Version, flags: ?*ServerFlags, alive: ?*u8) callconv(.c) Outcome;
 pub const ActionInfoFn = *const fn (rt: ?*const Runtime, action: ActionId, arg: ?*?*const Struct, ret: ?*?*const Struct, flags: ?*ActionFlags) callconv(.c) Outcome;
 
 pub const ServerWriteFn = *const fn (rt: ?*const Runtime, server: ServerId, state: StructHash, out: ?*?*anyopaque) callconv(.c) Outcome;
