@@ -1,0 +1,243 @@
+const std = @import("std");
+const abi = @import("abi.zig");
+
+
+// ################################################################################ //
+// # EXPLICIT FIELDS                                                              # //
+// ################################################################################ //
+
+pub const Desc = struct {
+    kind: abi.FieldKind,
+    shape: abi.FieldShape = .@"inline",
+    size: u64,
+    count: u64 = 1,
+};
+
+pub fn Field(comptime T: type, comptime desc: Desc) type {
+    return struct {
+        pub const keel_field_kind = desc.kind;
+        pub const keel_field_shape = desc.shape;
+        pub const keel_field_size = desc.size;
+        pub const keel_field_count = desc.count;
+
+        value: T,
+    };
+}
+
+pub fn Opaque(comptime T: type) type {
+    return Field(T, .{.kind = .@"opaque", .size = @sizeOf(T)});
+}
+pub fn Bytes(comptime n: usize) type {
+    return Field([n]u8, .{.kind = .uint, .size = 1, .count = n});
+}
+pub fn Text(comptime n: usize) type {
+    return Field([n]u8, .{.kind = .text, .size = 1, .count = n});
+}
+
+pub fn isExplicit(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "keel_field_kind");
+}
+
+
+// ################################################################################ //
+// # DESCRIBE                                                                     # //
+// ################################################################################ //
+
+pub fn Describe(comptime T: type) type {
+    if(@typeInfo(T) != .@"struct" or @typeInfo(T).@"struct".is_tuple)
+        @compileError("keel: `" ++ @typeName(T) ++ "` must be a struct to be described");
+
+    return struct {
+        pub const fields: []const abi.Field = collect(T, "", 0);
+        pub const desc: abi.Struct = .{
+            .name = .from(@typeName(T)),
+            .size = @sizeOf(T),
+            .alignment = @alignOf(T),
+            .fields = .from(fields),
+        };
+        pub const hash: abi.StructHash = .of(&desc);
+        pub const default: T = defaultOf(T);
+    };
+}
+
+fn collect(comptime T: type, comptime prefix: []const u8, comptime base: u64) []const abi.Field {
+    @setEvalBranchQuota(100_000);
+    const info = @typeInfo(T).@"struct";
+    var out: []const abi.Field = &.{};
+    for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+        if(attrs.@"comptime") continue;
+        const path = prefix ++ name;
+        const offset = base + @offsetOf(T, name);
+
+        if(isExplicit(F)) {
+            out = out ++ [_]abi.Field{explicit(F, path, offset + @offsetOf(F, "value"))};
+        } else if(map(F)) |m| {
+            out = out ++ [_]abi.Field{.{.name = .from(path), .offset = offset, .size = m.size, .count = m.count, .kind = m.kind, .shape = m.shape}};
+        } else if(@typeInfo(F) == .@"struct" and !@typeInfo(F).@"struct".is_tuple) {
+            out = out ++ collect(F, path ++ ".", offset);
+        } else {
+            @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++ "` has type `" ++ @typeName(F) ++
+                "` that keel cannot map, wrap it in keel.field.Opaque(" ++ @typeName(F) ++ ")");
+        }
+    }
+    return out;
+}
+
+fn explicit(comptime F: type, comptime path: []const u8, comptime offset: u64) abi.Field {
+    const V = @FieldType(F, "value");
+    const f: abi.Field = .{
+        .name = .from(path),
+        .offset = offset,
+        .size = F.keel_field_size,
+        .count = F.keel_field_count,
+        .kind = F.keel_field_kind,
+        .shape = F.keel_field_shape,
+    };
+    const footprint = switch(f.shape) {
+        .@"inline" => f.size * f.count,
+        .pointer => @sizeOf(*anyopaque),
+        .slice => @sizeOf(abi.Slice(anyopaque)),
+        _ => @compileError("keel: field `" ++ path ++ "` has an unknown shape"),
+    };
+    if(footprint != @sizeOf(V)) @compileError(std.fmt.comptimePrint(
+        "keel: field `{s}` is described as {d} bytes but `{s}` is {d} bytes", .{path, footprint, @typeName(V), @sizeOf(V)}));
+    return f;
+}
+
+fn defaultOf(comptime T: type) T {
+    const info = @typeInfo(T).@"struct";
+    for (info.field_names, info.field_attrs) |name, attrs| {
+        if(!attrs.@"comptime" and attrs.default_value_ptr == null)
+            @compileError("keel: field `" ++ name ++ "` of `" ++ @typeName(T) ++ "` needs a default value");
+    }
+    return .{};
+}
+
+
+// ################################################################################ //
+// # MAPPING                                                                      # //
+// ################################################################################ //
+
+const Mapping = struct {
+    kind: abi.FieldKind,
+    shape: abi.FieldShape = .@"inline",
+    size: u64,
+    count: u64 = 1,
+};
+
+fn map(comptime F: type) ?Mapping {
+    if(F == abi.Name) return .{.kind = .text, .shape = .slice, .size = 1};
+    if(abi.isSlice(F)) {
+        const e = element(F.Elem);
+        return .{.kind = e.kind, .shape = .slice, .size = e.size};
+    }
+    return switch(@typeInfo(F)) {
+        .bool => .{.kind = .bool, .size = 1},
+        .int => |i| switch(i.bits) {
+            8, 16, 32, 64 => .{.kind = if(i.signedness == .signed) .sint else .uint, .size = i.bits / 8},
+            else => null,
+        },
+        .float => |f| switch(f.bits) {
+            32, 64 => .{.kind = .float, .size = f.bits / 8},
+            else => null,
+        },
+        .@"enum" => |e| map(e.tag_type),
+        .pointer => |p| if(p.size == .slice) null else blk: {
+            const e = element(p.child);
+            break :blk .{.kind = e.kind, .shape = .pointer, .size = e.size};
+        },
+        .optional => |o| if(@typeInfo(o.child) == .pointer) map(o.child) else null,
+        .array => |a| array(a),
+        .@"struct" => |s| if(s.layout == .@"packed") map(s.backing_integer.?) else null,
+        else => null,
+    };
+}
+
+fn array(comptime a: std.builtin.Type.Array) ?Mapping {
+    if(a.len == 0) return null;
+    if(a.child == u8) {
+        if(a.sentinel()) |s| {
+            if(s == 0) return .{.kind = .text, .size = 1, .count = a.len};
+        } else return .{.kind = .uint, .size = 1, .count = a.len};
+    }
+    const e = map(a.child) orelse return null;
+    if(e.shape != .@"inline" or e.kind == .text) return null;
+    return .{.kind = e.kind, .size = e.size, .count = e.count * a.len};
+}
+
+fn element(comptime E: type) Mapping {
+    if(@typeInfo(E) != .@"opaque" and E != anyopaque) {
+        if(map(E)) |m| {
+            if(m.shape == .@"inline" and m.kind != .text and m.count == 1) return .{.kind = m.kind, .size = m.size};
+        }
+    }
+    return .{.kind = .uint, .size = 1};
+}
+
+
+// ################################################################################ //
+// # TESTS                                                                        # //
+// ################################################################################ //
+
+const testing = std.testing;
+
+const Vec = struct { x: f32 = 0, y: f32 = 0 };
+const Mode = enum(u8) { a, b };
+const Flags = packed struct(u16) { on: bool = false, _pad: u15 = 0 };
+
+const Sample = struct {
+    flag: bool = false,
+    count: u32 = 0,
+    delta: i16 = 0,
+    ratio: f64 = 0,
+    name: [8:0]u8 = @splat(0),
+    raw: [4]u8 = @splat(0),
+    grid: [2][3]i32 = @splat(@splat(0)),
+    pos: Vec = .{},
+    mode: Mode = .a,
+    flags: Flags = .{},
+    target: ?*u32 = null,
+    view: abi.Name = .empty,
+    items: abi.ConstSlice(u64) = .empty,
+    handle: Opaque(std.ArrayList(u8)) = .{.value = .empty},
+    label: Text(4) = .{.value = @splat(0)},
+};
+
+fn find(fields: []const abi.Field, name: []const u8) abi.Field {
+    for (fields) |f| {
+        if(std.mem.eql(u8, f.name.slice(), name)) return f;
+    }
+    unreachable;
+}
+
+test "mapping" {
+    const d = Describe(Sample);
+    const f = d.fields;
+    try testing.expectEqual(abi.FieldKind.bool, find(f, "flag").kind);
+    try testing.expectEqual(@as(u64, 4), find(f, "count").size);
+    try testing.expectEqual(abi.FieldKind.sint, find(f, "delta").kind);
+    try testing.expectEqual(abi.FieldKind.float, find(f, "ratio").kind);
+
+    const name = find(f, "name");
+    try testing.expectEqual(abi.FieldKind.text, name.kind);
+    try testing.expectEqual(@as(u64, 8), name.count);
+    try testing.expectEqual(abi.FieldKind.uint, find(f, "raw").kind);
+    try testing.expectEqual(@as(u64, 6), find(f, "grid").count);
+
+    try testing.expectEqual(@as(u64, @offsetOf(Sample, "pos") + @offsetOf(Vec, "y")), find(f, "pos.y").offset);
+    try testing.expectEqual(@as(u64, 1), find(f, "mode").size);
+    try testing.expectEqual(@as(u64, 2), find(f, "flags").size);
+    try testing.expectEqual(abi.FieldShape.pointer, find(f, "target").shape);
+    try testing.expectEqual(abi.FieldShape.slice, find(f, "view").shape);
+    try testing.expectEqual(abi.FieldKind.text, find(f, "view").kind);
+    try testing.expectEqual(@as(u64, 8), find(f, "items").size);
+
+    const handle = find(f, "handle");
+    try testing.expectEqual(abi.FieldKind.@"opaque", handle.kind);
+    try testing.expectEqual(@as(u64, @sizeOf(std.ArrayList(u8))), handle.size);
+    try testing.expectEqual(abi.FieldKind.text, find(f, "label").kind);
+
+    try testing.expect(d.hash != .none);
+    try testing.expectEqual(d.hash, abi.StructHash.of(&d.desc));
+    try testing.expectEqual(@as(u32, 0), d.default.count);
+}

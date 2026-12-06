@@ -28,7 +28,16 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run keel tests");
     const check_step = b.step("check", "Compile keel tests without running them");
-    for ([_]*std.Build.Module{keel, keel_host}) |mod| {
+    const runtime_tests = b.createModule(.{
+        .root_source_file = b.path("test/runtime.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "keel_host", .module = keel_host},
+        },
+    });
+    for ([_]*std.Build.Module{keel, keel_host, runtime_tests}) |mod| {
         const tests = b.addTest(.{.root_module = mod});
         test_step.dependOn(&b.addRunArtifact(tests).step);
         check_step.dependOn(&tests.step);

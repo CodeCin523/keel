@@ -396,6 +396,13 @@ const Context = struct {
         ctx.last_error_len = @intCast(len);
     }
 
+    fn fail(ctx: *Context, outcome: abi.Outcome) abi.Outcome {
+        if(ctx.last_error_len == 0) {
+            if(std.enums.tagName(abi.Outcome, outcome)) |name| ctx.setError(name);
+        }
+        return outcome;
+    }
+
     fn scratchAllocator(ctx: *Context) std.mem.Allocator {
         return .{.ptr = ctx, .vtable = &.{
             .alloc = scratchAlloc,
@@ -521,15 +528,16 @@ fn actionImpl(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.Struc
 
 fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHash, arg: ?*const anyopaque, ret_hash: abi.StructHash, ret: ?*anyopaque) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
+    ctx.last_error_len = 0;
     const host = ctx.host;
-    const hot = ctx.getAction(action) orelse return .invalid_arg;
-    const acold = ctx.getActionCold(action) orelse return .invalid_arg;
-    const scold = ctx.getServerCold(action.server) orelse return .invalid_arg;
-    if(safety and !acold.manifest.flags.lifecycle) return .type_mismatch;
-    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return .type_mismatch;
-    if(safety and arg_hash != .none and arg == null) return .invalid_arg;
-    if(safety and ret_hash != .none and ret == null) return .invalid_arg;
-    if(safety and acold.manifest.flags.main_thread and ctx != host.main) return .wrong_thread;
+    const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
+    const acold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
+    const scold = ctx.getServerCold(action.server) orelse return ctx.fail(.invalid_arg);
+    if(safety and !acold.manifest.flags.lifecycle) return ctx.fail(.type_mismatch);
+    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return ctx.fail(.type_mismatch);
+    if(safety and arg_hash != .none and arg == null) return ctx.fail(.invalid_arg);
+    if(safety and ret_hash != .none and ret == null) return ctx.fail(.invalid_arg);
+    if(safety and acold.manifest.flags.main_thread and ctx != host.main) return ctx.fail(.wrong_thread);
 
     for (scold.manifest.dependencies.items()) |dep| {
         const sid = host.server_ids.get(dep.server.slice()) orelse {
@@ -550,68 +558,72 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
     const mark = ctx.mark();
     const outcome = hot.func(host.servers[@intFromEnum(action.server)].state, rt, arg, ret);
     ctx.restore(mark);
-    if(outcome.isOk()) host.markAlive(action.server);
-    return outcome;
+    if(!outcome.isOk()) return ctx.fail(outcome);
+    host.markAlive(action.server);
+    return .ok;
 }
 fn callPtr(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHash, arg: ?*const anyopaque, ret_hash: abi.StructHash, ret: ?*anyopaque) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
-    const hot = ctx.getAction(action) orelse return .invalid_arg;
-    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return .type_mismatch;
-    if(safety and arg_hash != .none and arg == null) return .invalid_arg;
-    if(safety and ret_hash != .none and ret == null) return .invalid_arg;
+    ctx.last_error_len = 0;
+    const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
+    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return ctx.fail(.type_mismatch);
+    if(safety and arg_hash != .none and arg == null) return ctx.fail(.invalid_arg);
+    if(safety and ret_hash != .none and ret == null) return ctx.fail(.invalid_arg);
     if(safety) {
-        const cold = ctx.getActionCold(action) orelse return .invalid_arg;
-        if(cold.manifest.flags.lifecycle) return .type_mismatch;
-        if(cold.manifest.flags.main_thread and ctx != ctx.host.main) return .wrong_thread;
+        const cold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
+        if(cold.manifest.flags.lifecycle) return ctx.fail(.type_mismatch);
+        if(cold.manifest.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
     }
 
     const mark = ctx.mark();
-    defer ctx.restore(mark);
-    return hot.func(ctx.host.servers[@intFromEnum(action.server)].state, rt, arg, ret);
+    const outcome = hot.func(ctx.host.servers[@intFromEnum(action.server)].state, rt, arg, ret);
+    ctx.restore(mark);
+    return if(outcome.isOk()) .ok else ctx.fail(outcome);
 }
 fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgList, rets: ?*abi.ArgList) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
-    const a = args orelse return if(safety) .invalid_arg else unreachable;
-    const r = rets orelse return if(safety) .invalid_arg else unreachable;
+    ctx.last_error_len = 0;
+    const a = args orelse return if(safety) ctx.fail(.invalid_arg) else unreachable;
+    const r = rets orelse return if(safety) ctx.fail(.invalid_arg) else unreachable;
     r.* = .empty;
-    const hot = ctx.getAction(action) orelse return .invalid_arg;
-    const cold = ctx.getActionCold(action) orelse return .invalid_arg;
-    if(safety and cold.manifest.flags.lifecycle) return .type_mismatch;
-    if(safety and cold.manifest.flags.main_thread and ctx != ctx.host.main) return .wrong_thread;
+    const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
+    const cold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
+    if(safety and cold.manifest.flags.lifecycle) return ctx.fail(.type_mismatch);
+    if(safety and cold.manifest.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
 
     const top = ctx.mark();
     var ret: ?[*]u8 = null;
-    if(cold.manifest.ret) |t| ret = ctx.push(t.size, t.alignment) orelse return .out_of_memory;
+    if(cold.manifest.ret) |t| ret = ctx.push(t.size, t.alignment) orelse return ctx.fail(.out_of_memory);
     const mark = ctx.mark();
 
     var arg: ?[*]u8 = null;
     if(cold.manifest.arg) |t| {
         arg = ctx.push(t.size, t.alignment) orelse {
             ctx.restore(top);
-            return .out_of_memory;
+            return ctx.fail(.out_of_memory);
         };
         const bytes = arg.?[0..t.size];
         if(cold.manifest.arg_default) |d| @memcpy(bytes, @as([*]const u8, @ptrCast(d))) else @memset(bytes, 0);
         ir.decode(t, a.*, bytes) catch |e| {
             ctx.restore(top);
-            return .fromError(e);
+            return ctx.fail(.fromError(e));
         };
     } else if(a.len != 0) {
         ctx.restore(top);
-        return .not_found;
+        return ctx.fail(.not_found);
     }
 
     const outcome = hot.func(ctx.host.servers[@intFromEnum(action.server)].state, rt, @ptrCast(arg), @ptrCast(ret));
     ctx.restore(mark);
     if(!outcome.isOk()) {
         ctx.restore(top);
-        return outcome;
+        return ctx.fail(outcome);
     }
 
     if(cold.manifest.ret) |t| {
         r.* = ir.encode(t, ret.?[0..t.size], ctx.scratchAllocator()) catch |e| {
             ctx.restore(top);
-            return .fromError(e);
+            return ctx.fail(.fromError(e));
         };
     }
     return .ok;
