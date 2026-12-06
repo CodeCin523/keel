@@ -35,7 +35,7 @@ typedef struct {
     ((((uint32_t)(maj)) & KEEL_VERSION_MAJOR_MASK) << KEEL_VERSION_MAJOR_SHIFT) | \
     ((((uint32_t)(min)) & KEEL_VERSION_MINOR_MASK) << KEEL_VERSION_MINOR_SHIFT) | \
     ((((uint32_t)(pat)) & KEEL_VERSION_PATCH_MASK) << KEEL_VERSION_PATCH_SHIFT) }
-#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(3,0,0)
+#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(0,3,1)
 
 static inline uint8_t keel_version_fits(uint32_t major, uint32_t minor, uint32_t patch) {
     return major <= KEEL_VERSION_MAJOR_MASK && minor <= KEEL_VERSION_MINOR_MASK && patch <= KEEL_VERSION_PATCH_MASK;
@@ -98,16 +98,15 @@ typedef uint32_t KeelOutcome;
 #define KEEL_OUTCOME_NOT_FOUND 1u
 #define KEEL_OUTCOME_TYPE_MISMATCH 2u
 #define KEEL_OUTCOME_INVALID_ARG 3u
-#define KEEL_OUTCOME_INVALID_RET 4u
-#define KEEL_OUTCOME_BAD_STATE 5u
-#define KEEL_OUTCOME_DUPLICATE 6u
-#define KEEL_OUTCOME_VERSION 7u
-#define KEEL_OUTCOME_OUT_OF_MEMORY 8u
-#define KEEL_OUTCOME_UNSUPPORTED 9u
-#define KEEL_OUTCOME_NOT_ALIVE 10u
-#define KEEL_OUTCOME_VALUE_RANGE 11u
-#define KEEL_OUTCOME_STALE 12u
-#define KEEL_OUTCOME_WRONG_THREAD 13u
+#define KEEL_OUTCOME_BAD_STATE 4u
+#define KEEL_OUTCOME_DUPLICATE 5u
+#define KEEL_OUTCOME_VERSION 6u
+#define KEEL_OUTCOME_OUT_OF_MEMORY 7u
+#define KEEL_OUTCOME_UNSUPPORTED 8u
+#define KEEL_OUTCOME_NOT_ALIVE 9u
+#define KEEL_OUTCOME_VALUE_RANGE 10u
+#define KEEL_OUTCOME_STALE 11u
+#define KEEL_OUTCOME_WRONG_THREAD 12u
 #define KEEL_OUTCOME_USER_BASE 0x10000u /* server-defined codes start here; named per server */
 
 static inline uint8_t keel_outcome_is_ok(KeelOutcome o) { return o == KEEL_OUTCOME_OK; }
@@ -322,13 +321,27 @@ typedef struct {
 /* # RUNTIME && BUILDER                                                           # */
 /* ################################################################################ */
 
+/* Pointer arguments must be non-NULL, except: call_ptr/call_lifecycle arg and ret, free ptr,
+ * and the *_info outs (NULL = not wanted). */
+
+typedef KeelOutcome (*KeelRuntimeCreateFn)(const KeelRuntime *rt, const KeelRuntime **out);
+typedef KeelOutcome (*KeelRuntimeDestroyFn)(const KeelRuntime *rt);
+
 typedef KeelOutcome (*KeelFindServerFn)(const KeelRuntime *rt, KeelName name, KeelServerId *out);
 typedef KeelOutcome (*KeelFindActionFn)(const KeelRuntime *rt, KeelServerId server, KeelName name, KeelActionId *out);
+
+typedef KeelOutcome (*KeelServerInfoFn)(const KeelRuntime *rt, KeelServerId server, const KeelStruct **state, KeelVersion *version, KeelServerFlags *flags);
+typedef KeelOutcome (*KeelActionInfoFn)(const KeelRuntime *rt, KeelActionId action, const KeelStruct **arg, const KeelStruct **ret, KeelActionFlags *flags);
 
 typedef KeelOutcome (*KeelServerWriteFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, void **out);
 typedef KeelOutcome (*KeelServerReadFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, const void **out);
 typedef KeelOutcome (*KeelActionImplFn)(const KeelRuntime *rt, KeelActionId action, KeelStructHash arg_hash, KeelStructHash ret_hash, KeelActionFn *out);
 
+/* LIFECYCLE actions only. Checks dependencies (present, version, alive) and MAIN_THREAD,
+ * marks the server alive on success. */
+typedef KeelOutcome (*KeelCallLifecycleFn)(const KeelRuntime *rt, KeelActionId action,
+    KeelStructHash arg_hash, const void *arg,
+    KeelStructHash ret_hash, void *ret);
 typedef KeelOutcome (*KeelCallPtrFn)(const KeelRuntime *rt, KeelActionId action,
     KeelStructHash arg_hash, const void *arg,
     KeelStructHash ret_hash, void *ret);
@@ -349,13 +362,20 @@ struct KeelRuntime {
     KeelVersion abi;
     void *ctx;
 
+    KeelRuntimeCreateFn runtime_create;
+    KeelRuntimeDestroyFn runtime_destroy;
+
     KeelFindServerFn find_server;
     KeelFindActionFn find_action;
+
+    KeelServerInfoFn server_info;
+    KeelActionInfoFn action_info;
 
     KeelServerWriteFn server_write;
     KeelServerReadFn server_read;
     KeelActionImplFn action_impl;
 
+    KeelCallLifecycleFn call_lifecycle;
     KeelCallPtrFn call_ptr;
     KeelCallIrFn call_ir;
 
@@ -408,7 +428,7 @@ KEEL_STATIC_ASSERT(sizeof(KeelPackageManifest) == 48, "KeelPackageManifest");
 KEEL_STATIC_ASSERT(sizeof(KeelScalar) == 24, "KeelScalar");
 KEEL_STATIC_ASSERT(sizeof(KeelArg) == 32, "KeelArg");
 KEEL_STATIC_ASSERT(sizeof(KeelArgList) == 16, "KeelArgList");
-KEEL_STATIC_ASSERT(sizeof(KeelRuntime) == 128, "KeelRuntime");
+KEEL_STATIC_ASSERT(sizeof(KeelRuntime) == 168, "KeelRuntime");
 KEEL_STATIC_ASSERT(sizeof(KeelBuilder) == 24, "KeelBuilder");
 KEEL_STATIC_ASSERT(offsetof(KeelPackageManifest, abi) == 0, "abi must be first");
 KEEL_STATIC_ASSERT(offsetof(KeelRuntime, abi) == 0, "abi must be first");

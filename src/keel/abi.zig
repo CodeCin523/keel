@@ -14,7 +14,7 @@ pub const Version = packed struct(u32) {
     minor: u10,
     major: u10,
 
-    pub const abi: Version = .init(3,0,0);
+    pub const abi: Version = .init(0,3,1);
 
     pub fn init(major: u10, minor: u10, patch: u12) Version {
         return .{.major = major, .minor = minor, .patch = patch};
@@ -179,16 +179,15 @@ pub const Outcome = enum(u32) {
     not_found = 1,
     type_mismatch = 2,
     invalid_arg = 3,
-    invalid_ret = 4, // will probably depricate it.
-    bad_state = 5,
-    duplicate = 6,
-    version = 7,
-    out_of_memory = 8,
-    unsupported = 9,
-    not_alive = 10,
-    value_range = 11,
-    stale = 12,
-    wrong_thread = 13,
+    bad_state = 4,
+    duplicate = 5,
+    version = 6,
+    out_of_memory = 7,
+    unsupported = 8,
+    not_alive = 9,
+    value_range = 10,
+    stale = 11,
+    wrong_thread = 12,
     _,
 
     pub const user_base: u32 = 0x10000;
@@ -206,7 +205,6 @@ pub const Outcome = enum(u32) {
             error.NotFound => .not_found,
             error.TypeMismatch => .type_mismatch,
             error.InvalidArg => .invalid_arg,
-            error.InvalidRet => .invalid_ret,
             error.BadState => .bad_state,
             error.Duplicate => .duplicate,
             error.Version => .version,
@@ -226,7 +224,6 @@ pub const Outcome = enum(u32) {
             .not_found => error.NotFound,
             .type_mismatch => error.TypeMismatch,
             .invalid_arg => error.InvalidArg,
-            .invalid_ret => error.InvalidRet,
             .bad_state => error.BadState,
             .duplicate => error.Duplicate,
             .version => error.Version,
@@ -245,7 +242,6 @@ pub const Error = error{
     NotFound,
     TypeMismatch,
     InvalidArg,
-    InvalidRet,
     BadState,
     Duplicate,
     Version,
@@ -397,9 +393,9 @@ pub const StructHash = enum(u64) {
 // # PACKAGE                                                                      # //
 // ################################################################################ //
 
-pub const ServerDeinitFn = *const fn (state: ?*anyopaque, rt: *const Runtime) callconv(.c) void;
-pub const ServerPatchFn = *const fn (state: ?*anyopaque, rt: *const Runtime) callconv(.c) void;
-pub const ActionFn = *const fn (state: ?*anyopaque, rt: *const Runtime, arg: ?*const anyopaque, ret: ?*anyopaque) callconv(.c) Outcome;
+pub const ServerDeinitFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime) callconv(.c) void;
+pub const ServerPatchFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime) callconv(.c) void;
+pub const ActionFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime, arg: ?*const anyopaque, ret: ?*anyopaque) callconv(.c) Outcome;
 
 pub const Dependency = extern struct {
     server: Name,
@@ -443,7 +439,7 @@ pub const export_symbol_package = "keel_package";
 pub const export_symbol_build = "keel_build";
 
 /// C: `KeelBuildFn`
-pub const BuildFn = *const fn (b: *const Builder) callconv(.c) Outcome;
+pub const BuildFn = *const fn (b: ?*const Builder) callconv(.c) Outcome;
 
 
 // ################################################################################ //
@@ -488,36 +484,50 @@ pub const ArgList = ConstSlice(Arg);
 // # RUNTIME && BUILDER                                                           # //
 // ################################################################################ //
 
-pub const FindServerFn = *const fn (rt: *const Runtime, name: Name, out: *ServerId) callconv(.c) Outcome;
-pub const FindActionFn = *const fn (rt: *const Runtime, server: ServerId, name: Name, out: *ActionId) callconv(.c) Outcome;
+pub const RuntimeCreateFn = *const fn (rt: ?*const Runtime, out: ?**const Runtime) callconv(.c) Outcome;
+pub const RuntimeDestroyFn = *const fn (rt: ?*const Runtime) callconv(.c) Outcome;
 
-pub const ServerWriteFn = *const fn (rt: *const Runtime, server: ServerId, state: StructHash, out: *?*anyopaque) callconv(.c) Outcome;
-pub const ServerReadFn = *const fn (rt: *const Runtime, server: ServerId, state: StructHash, out: *?*const anyopaque) callconv(.c) Outcome;
-pub const ActionImplFn = *const fn (rt: *const Runtime, action: ActionId, arg_hash: StructHash, ret_hash: StructHash, out: *?ActionFn) callconv(.c) Outcome;
+pub const FindServerFn = *const fn (rt: ?*const Runtime, name: Name, out: ?*ServerId) callconv(.c) Outcome;
+pub const FindActionFn = *const fn (rt: ?*const Runtime, server: ServerId, name: Name, out: ?*ActionId) callconv(.c) Outcome;
 
-pub const CallPtrFn = *const fn (rt: *const Runtime, action: ActionId, arg_hash: StructHash, arg: ?*const anyopaque, ret_hash: StructHash, ret: ?*anyopaque) callconv(.c) Outcome;
-pub const CallIrFn = *const fn (rt: *const Runtime, action: ActionId, args: *const ArgList, rets: *ArgList) callconv(.c) Outcome;
+pub const ServerInfoFn = *const fn (rt: ?*const Runtime, server: ServerId, state: ?*?*const Struct, version: ?*Version, flags: ?*ServerFlags) callconv(.c) Outcome;
+pub const ActionInfoFn = *const fn (rt: ?*const Runtime, action: ActionId, arg: ?*?*const Struct, ret: ?*?*const Struct, flags: ?*ActionFlags) callconv(.c) Outcome;
 
-pub const AllocFn = *const fn (rt: *const Runtime, size: u64, @"align": u64, out: *?*anyopaque) callconv(.c) Outcome;
-pub const FreeFn = *const fn (rt: *const Runtime, ptr: ?*anyopaque, size: u64, @"align": u64) callconv(.c) void;
-pub const ScratchPushFn = *const fn (rt: *const Runtime, size: u64, @"align": u64, out: *?*anyopaque) callconv(.c) Outcome;
-pub const ScratchMarkFn = *const fn (rt: *const Runtime) callconv(.c) u64;
-pub const ScratchRestoreFn = *const fn (rt: *const Runtime, mark: u64) callconv(.c) void;
+pub const ServerWriteFn = *const fn (rt: ?*const Runtime, server: ServerId, state: StructHash, out: ?*?*anyopaque) callconv(.c) Outcome;
+pub const ServerReadFn = *const fn (rt: ?*const Runtime, server: ServerId, state: StructHash, out: ?*?*const anyopaque) callconv(.c) Outcome;
+pub const ActionImplFn = *const fn (rt: ?*const Runtime, action: ActionId, arg_hash: StructHash, ret_hash: StructHash, out: ?*?ActionFn) callconv(.c) Outcome;
 
-pub const SetErrorFn = *const fn (rt: *const Runtime, message: Name) callconv(.c) void;
-pub const LastErrorFn = *const fn (rt: *const Runtime) callconv(.c) Name;
+pub const CallLifecycleFn = *const fn (rt: ?*const Runtime, action: ActionId, arg_hash: StructHash, arg: ?*const anyopaque, ret_hash: StructHash, ret: ?*anyopaque) callconv(.c) Outcome;
+pub const CallPtrFn = *const fn (rt: ?*const Runtime, action: ActionId, arg_hash: StructHash, arg: ?*const anyopaque, ret_hash: StructHash, ret: ?*anyopaque) callconv(.c) Outcome;
+pub const CallIrFn = *const fn (rt: ?*const Runtime, action: ActionId, args: ?*const ArgList, rets: ?*ArgList) callconv(.c) Outcome;
+
+pub const AllocFn = *const fn (rt: ?*const Runtime, size: u64, @"align": u64, out: ?*?*anyopaque) callconv(.c) Outcome;
+pub const FreeFn = *const fn (rt: ?*const Runtime, ptr: ?*anyopaque, size: u64, @"align": u64) callconv(.c) void;
+pub const ScratchPushFn = *const fn (rt: ?*const Runtime, size: u64, @"align": u64, out: ?*?*anyopaque) callconv(.c) Outcome;
+pub const ScratchMarkFn = *const fn (rt: ?*const Runtime) callconv(.c) u64;
+pub const ScratchRestoreFn = *const fn (rt: ?*const Runtime, mark: u64) callconv(.c) void;
+
+pub const SetErrorFn = *const fn (rt: ?*const Runtime, message: Name) callconv(.c) void;
+pub const LastErrorFn = *const fn (rt: ?*const Runtime) callconv(.c) Name;
 
 pub const Runtime = extern struct {
     abi: Version,
     ctx: ?*anyopaque,
 
+    runtime_create: RuntimeCreateFn,
+    runtime_destroy: RuntimeDestroyFn,
+
     find_server: FindServerFn,
     find_action: FindActionFn,
+
+    server_info: ServerInfoFn,
+    action_info: ActionInfoFn,
 
     server_write: ServerWriteFn,
     server_read: ServerReadFn,
     action_impl: ActionImplFn,
 
+    call_lifecycle: CallLifecycleFn,
     call_ptr: CallPtrFn,
     call_ir: CallIrFn,
 
@@ -531,7 +541,7 @@ pub const Runtime = extern struct {
     last_error: LastErrorFn,
 };
 
-pub const RegisterServerFn = *const fn (b: *const Builder, m: *const ServerManifest) callconv(.c) Outcome;
+pub const RegisterServerFn = *const fn (b: ?*const Builder, m: ?*const ServerManifest) callconv(.c) Outcome;
 
 pub const Builder = extern struct {
     abi: Version,
@@ -554,7 +564,7 @@ comptime {
         .{ Struct, 48 },         .{ StructHash, 8 },        .{ Dependency, 24 },
         .{ ActionManifest, 56 }, .{ ServerManifest, 88 },   .{ PackageManifest, 48 },
         .{ Scalar, 24 },         .{ Arg, 32 },              .{ ArgList, 16 },
-        .{ Runtime, 128 },       .{ Builder, 24 },
+        .{ Runtime, 168 },       .{ Builder, 24 },
     };
     for (expect) |e| {
         if (@sizeOf(e[0]) != e[1])
@@ -594,7 +604,7 @@ test "outcome" {
     }
     try std.testing.expectError(error.User, @as(Outcome, @enumFromInt(Outcome.user_base + 7)).check());
     try std.testing.expect(Outcome.fromError(error.User).isUser());
-    try std.testing.expectError(error.Unsupported, @as(Outcome, @enumFromInt(14)).check());
+    try std.testing.expectError(error.Unsupported, @as(Outcome, @enumFromInt(@intFromEnum(Outcome.wrong_thread) + 1)).check());
 }
 
 test "slice" {
