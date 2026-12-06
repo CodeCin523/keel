@@ -34,8 +34,8 @@ pub fn Server(comptime S: type) type {
                 out[i] = .{
                     .name = .from(name),
                     .flags = A.flags,
-                    .arg = if(A.Arg) |T| &field.Describe(T).desc else null,
-                    .arg_default = if(A.Arg) |T| &field.Describe(T).default else null,
+                    .arg = if(A.ArgWire) |T| &field.Describe(T).desc else null,
+                    .arg_default = if(A.Arg) |T| (if(actions_.Wire(T) == T) &field.Describe(T).default else null) else null,
                     .ret = if(A.RetWire) |T| &field.Describe(T).desc else null,
                     .func = A.shim,
                 };

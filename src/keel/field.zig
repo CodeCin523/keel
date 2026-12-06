@@ -75,6 +75,12 @@ fn collect(comptime T: type, comptime prefix: []const u8, comptime base: u64) []
             out = out ++ [_]abi.Field{.{.name = .from(path), .offset = offset, .size = m.size, .count = m.count, .kind = m.kind, .shape = m.shape}};
         } else if(@typeInfo(F) == .@"struct" and !@typeInfo(F).@"struct".is_tuple) {
             out = out ++ collect(F, path ++ ".", offset);
+        } else if(@typeInfo(F) == .pointer and @typeInfo(F).pointer.size != .slice) {
+            @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++ "` is a pointer, which may be null once it crosses keel, " ++
+                "use ?" ++ @typeName(F) ++ " or keel.field.Opaque(" ++ @typeName(F) ++ ")");
+        } else if(@typeInfo(F) == .pointer and @typeInfo(F).pointer.size == .slice) {
+            @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++ "` is a Zig slice, which has no fixed layout, " ++
+                "use keel.Slice, keel.ConstSlice or keel.Name instead");
         } else {
             @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++ "` has type `" ++ @typeName(F) ++
                 "` that keel cannot map, wrap it in keel.field.Opaque(" ++ @typeName(F) ++ ")");
@@ -142,11 +148,11 @@ fn map(comptime F: type) ?Mapping {
             else => null,
         },
         .@"enum" => |e| map(e.tag_type),
-        .pointer => |p| if(p.size == .slice) null else blk: {
-            const e = element(p.child);
-            break :blk .{.kind = e.kind, .shape = .pointer, .size = e.size};
+        .pointer => |p| if(p.size == .c) pointer(p.child) else null,
+        .optional => |o| switch(@typeInfo(o.child)) {
+            .pointer => |p| if(p.size == .slice) null else pointer(p.child),
+            else => null,
         },
-        .optional => |o| if(@typeInfo(o.child) == .pointer) map(o.child) else null,
         .array => |a| array(a),
         .@"struct" => |s| if(s.layout == .@"packed") map(s.backing_integer.?) else null,
         else => null,
@@ -163,6 +169,11 @@ fn array(comptime a: std.builtin.Type.Array) ?Mapping {
     const e = map(a.child) orelse return null;
     if(e.shape != .@"inline" or e.kind == .text) return null;
     return .{.kind = e.kind, .size = e.size, .count = e.count * a.len};
+}
+
+fn pointer(comptime E: type) Mapping {
+    const e = element(E);
+    return .{.kind = e.kind, .shape = .pointer, .size = e.size};
 }
 
 fn element(comptime E: type) Mapping {
@@ -183,6 +194,7 @@ const testing = std.testing;
 
 const Vec = struct { x: f32 = 0, y: f32 = 0 };
 const Mode = enum(u8) { a, b };
+const anchor: u32 = 0;
 const Flags = packed struct(u16) { on: bool = false, _pad: u15 = 0 };
 
 const Sample = struct {
@@ -201,6 +213,7 @@ const Sample = struct {
     items: abi.ConstSlice(u64) = .empty,
     handle: Opaque(std.ArrayList(u8)) = .{.value = .empty},
     label: Text(4) = .{.value = @splat(0)},
+    own: Opaque(*const u32) = .{.value = &anchor},
 };
 
 fn find(fields: []const abi.Field, name: []const u8) abi.Field {
@@ -236,6 +249,7 @@ test "mapping" {
     try testing.expectEqual(abi.FieldKind.@"opaque", handle.kind);
     try testing.expectEqual(@as(u64, @sizeOf(std.ArrayList(u8))), handle.size);
     try testing.expectEqual(abi.FieldKind.text, find(f, "label").kind);
+    try testing.expectEqual(abi.FieldKind.@"opaque", find(f, "own").kind);
 
     try testing.expect(d.hash != .none);
     try testing.expectEqual(d.hash, abi.StructHash.of(&d.desc));

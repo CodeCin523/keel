@@ -98,7 +98,8 @@ pub fn lifecycle(rt: Rt, aid: anytype, args: ArgOf(@TypeOf(aid).Action)) CallErr
 fn invoke(rt: Rt, aid: anytype, args: ArgOf(@TypeOf(aid).Action), f: abi.CallPtrFn) CallError(@TypeOf(aid).Action)!RetOf(@TypeOf(aid).Action) {
     const A = @TypeOf(aid).Action;
     var wire: if(A.RetWire) |W| W else void = undefined;
-    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &args else null;
+    const arg_wire = if(A.Arg) |T| actions.toWire(T, args) else {};
+    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &arg_wire else null;
     const ret_ptr: ?*anyopaque = if(A.RetWire != null) &wire else null;
     try errors.outcomeError(A.Server, CallError(A), f(rt.raw, aid.id, argHash(A), arg_ptr, retHash(A), ret_ptr));
     return if(A.Ret) |T| actions.fromWire(T, wire) else {};
@@ -107,7 +108,8 @@ fn invoke(rt: Rt, aid: anytype, args: ArgOf(@TypeOf(aid).Action), f: abi.CallPtr
 fn invokeDirect(rt: Rt, d: anytype, args: ArgOf(@TypeOf(d).Action)) CallError(@TypeOf(d).Action)!RetOf(@TypeOf(d).Action) {
     const A = @TypeOf(d).Action;
     var wire: if(A.RetWire) |W| W else void = undefined;
-    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &args else null;
+    const arg_wire = if(A.Arg) |T| actions.toWire(T, args) else {};
+    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &arg_wire else null;
     const ret_ptr: ?*anyopaque = if(A.RetWire != null) &wire else null;
     try errors.outcomeError(A.Server, CallError(A), d.func(d.state, rt.raw, arg_ptr, ret_ptr));
     return if(A.Ret) |T| actions.fromWire(T, wire) else {};
@@ -131,7 +133,7 @@ fn CallError(comptime A: type) type {
 }
 
 fn argHash(comptime A: type) abi.StructHash {
-    return if(A.Arg) |T| field.Describe(T).hash else .none;
+    return if(A.ArgWire) |T| field.Describe(T).hash else .none;
 }
 fn retHash(comptime A: type) abi.StructHash {
     return if(A.RetWire) |T| field.Describe(T).hash else .none;
