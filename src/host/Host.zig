@@ -1,11 +1,25 @@
 const std = @import("std");
-const abi = @import("keel").abi;
+const builtin = @import("builtin");
+const keel = @import("keel");
+const abi = keel.abi;
 const ir = @import("ir.zig");
 
 const Host = @This();
 
 const safety = std.debug.runtime_safety;
 const context_chunk = 64;
+
+pub const Options = struct {
+    max_servers: u16 = 1024,
+    max_actions: u16 = 16384,
+    scratch_size: u64 = 1 << 20,
+};
+
+const State = enum {
+    building,
+    running,
+    failed,
+};
 
 const ActionHot = extern struct {
     func: abi.ActionFn,
@@ -47,6 +61,181 @@ free_contexts: ?*Context,
 context_chunks: std.ArrayList([]Context),
 scratch_size: u64,
 live_contexts: if(safety) u32 else void,
+
+state: State,
+builder: abi.Builder,
+libraries: std.ArrayList(std.DynLib),
+arena: std.heap.ArenaAllocator,
+
+
+// ################################################################################ //
+// # LIFETIME                                                                     # //
+// ################################################################################ //
+
+pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
+    const actions = try gpa.alloc(ActionHot, options.max_actions);
+    errdefer gpa.free(actions);
+    const servers = try gpa.alloc(ServerHot, options.max_servers);
+    errdefer gpa.free(servers);
+    const init_order = try gpa.alloc(abi.ServerId, options.max_servers);
+    errdefer gpa.free(init_order);
+
+    host.* = .{
+        .actions = actions,
+        .servers = servers,
+        .action_count = 0,
+        .server_count = 0,
+        .action_cold = .empty,
+        .server_cold = .empty,
+        .server_ids = .empty,
+        .gpa = gpa,
+        .io = io,
+        .mutex = .init,
+        .init_order = init_order,
+        .init_count = 0,
+        .main = undefined,
+        .free_contexts = null,
+        .context_chunks = .empty,
+        .scratch_size = options.scratch_size,
+        .live_contexts = if(safety) 0 else {},
+        .state = .building,
+        .builder = builder_template,
+        .libraries = .empty,
+        .arena = .init(gpa),
+    };
+    host.builder.ctx = host;
+
+    errdefer {
+        for (host.context_chunks.items) |chunk| gpa.free(chunk);
+        host.context_chunks.deinit(gpa);
+    }
+    const main = try host.acquireContext();
+    main.init(host, try gpa.alloc(u8, options.scratch_size));
+    if(safety) main.owner = .init(std.Thread.getCurrentId());
+    host.main = main;
+}
+
+pub fn build(host: *Host, dir_path: []const u8) !void {
+    std.debug.assert(host.state == .building);
+
+    const Package = struct {
+        lib: std.DynLib,
+        manifest: *const abi.PackageManifest,
+        build: abi.BuildFn,
+        done: bool,
+    };
+    var packages: std.ArrayList(Package) = .empty;
+    defer packages.deinit(host.gpa);
+    var owned = false;
+    errdefer if(!owned) for (packages.items) |*p| p.lib.close();
+
+    var dir = try std.Io.Dir.cwd().openDir(host.io, dir_path, .{.iterate = true});
+    defer dir.close(host.io);
+    var it = dir.iterate();
+    while(try it.next(host.io)) |entry| {
+        if(entry.kind != .file and entry.kind != .sym_link) continue;
+        if(!std.mem.endsWith(u8, entry.name, comptime builtin.target.dynamicLibSuffix())) continue;
+        errdefer host.main.setError(entry.name);
+
+        const path = try std.fs.path.join(host.gpa, &.{dir_path, entry.name});
+        defer host.gpa.free(path);
+        var lib = try std.DynLib.open(path);
+        errdefer lib.close();
+        const manifest = lib.lookup(*const abi.PackageManifest, abi.export_symbol_package) orelse return error.MissingSymbol;
+        const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
+        try packages.append(host.gpa, .{.lib = lib, .manifest = manifest, .build = build_fn, .done = false});
+    }
+
+    const list = packages.items;
+    for (list, 0..) |p, i| {
+        const m = p.manifest;
+        if(!m.name.isValid() or m.name.len == 0 or !m.dependencies.isValid()) return error.InvalidArg;
+        errdefer host.main.setError(m.name.slice());
+        if(!abi.Version.abi.satisfies(m.abi)) return error.Version;
+        for (list[0..i]) |q| {
+            if(q.manifest.name.eql(m.name)) return error.Duplicate;
+        }
+        for (m.dependencies.items()) |dep| {
+            if(!dep.server.isValid()) return error.InvalidArg;
+            const q = findPackage(list, dep.server) orelse return error.NotFound;
+            if(!q.manifest.version.satisfies(dep.want)) return error.Version;
+        }
+    }
+
+    const order = try host.gpa.alloc(usize, list.len);
+    defer host.gpa.free(order);
+    var n: usize = 0;
+    while(n < list.len) {
+        const before = n;
+        for (list, 0..) |*p, i| {
+            if(p.done) continue;
+            const ready = for (p.manifest.dependencies.items()) |dep| {
+                if(!findPackage(list, dep.server).?.done) break false;
+            } else true;
+            if(!ready) continue;
+            p.done = true;
+            order[n] = i;
+            n += 1;
+        }
+        if(n == before) return error.BadState;
+    }
+
+    try host.libraries.ensureUnusedCapacity(host.gpa, list.len);
+    for (list) |p| host.libraries.appendAssumeCapacity(p.lib);
+    owned = true;
+
+    for (order) |i| {
+        list[i].build(&host.builder).check() catch |e| {
+            host.state = .failed;
+            host.main.setError(list[i].manifest.name.slice());
+            return e;
+        };
+    }
+}
+
+pub fn start(host: *Host) keel.Runtime {
+    std.debug.assert(host.state == .building);
+    host.state = .running;
+    return .{.raw = &host.main.runtime};
+}
+
+pub fn deinit(host: *Host) void {
+    host.deinitServers();
+
+    for (host.server_cold.items, 0..) |*cold, i| {
+        if(cold.manifest.state) |t| {
+            if(host.servers[i].state) |p| host.gpa.rawFree(@as([*]u8, @ptrCast(p))[0..t.size], .fromByteUnits(t.alignment), @returnAddress());
+        }
+        cold.action_ids.deinit(host.gpa);
+    }
+    host.server_cold.deinit(host.gpa);
+    host.action_cold.deinit(host.gpa);
+    host.server_ids.deinit(host.gpa);
+
+    for (host.context_chunks.items) |chunk| {
+        for (chunk) |*c| {
+            if(c.scratch_ptr.len != 0) host.gpa.free(c.scratch_ptr);
+        }
+        host.gpa.free(chunk);
+    }
+    host.context_chunks.deinit(host.gpa);
+
+    host.gpa.free(host.init_order);
+    host.gpa.free(host.servers);
+    host.gpa.free(host.actions);
+
+    for (host.libraries.items) |*lib| lib.close();
+    host.libraries.deinit(host.gpa);
+    host.arena.deinit();
+    host.* = undefined;
+}
+
+fn findPackage(list: anytype, name: abi.Name) ?@TypeOf(&list[0]) {
+    for (list) |*p| {
+        if(p.manifest.name.eql(name)) return p;
+    }
+    return null;
+}
 
 
 // ################################################################################ //
@@ -188,10 +377,10 @@ const Context = struct {
     inline fn push(ctx: *Context, size: u64, alignment: u64) ?[*]u8 {
         if(safety and !validAlign(alignment)) return null;
         const base = @intFromPtr(ctx.scratch_ptr.ptr);
-        const start = std.mem.alignForward(u64, base + ctx.scratch_cur, alignment) - base;
-        if(start + size > ctx.scratch_ptr.len) return null;
-        ctx.scratch_cur = start + size;
-        return ctx.scratch_ptr.ptr + start;
+        const offset = std.mem.alignForward(u64, base + ctx.scratch_cur, alignment) - base;
+        if(offset + size > ctx.scratch_ptr.len) return null;
+        ctx.scratch_cur = offset + size;
+        return ctx.scratch_ptr.ptr + offset;
     }
     inline fn mark(ctx: *Context) u64 {
         return ctx.scratch_cur;
@@ -493,4 +682,124 @@ const template: abi.Runtime = .{
     .scratch_restore = scratchRestore,
     .set_error = setError,
     .last_error = lastError,
+};
+
+
+// ################################################################################ //
+// # BUILDER TEMPLATE                                                             # //
+// ################################################################################ //
+
+fn registerServer(b: ?*const abi.Builder, manifest: ?*const abi.ServerManifest) callconv(.c) abi.Outcome {
+    const bld = b orelse return if(safety) .invalid_arg else unreachable;
+    const host: *Host = @constCast(@as(*const Host, @fieldParentPtr("builder", bld)));
+    if(safety and bld.ctx != @as(?*anyopaque, host)) return .invalid_arg;
+    if(safety and host.state != .building) return .bad_state;
+    const m = manifest orelse return if(safety) .invalid_arg else unreachable;
+
+    if(!m.name.isValid() or m.name.len == 0 or !m.actions.isValid() or !m.dependencies.isValid()) return .invalid_arg;
+    if(m.flags.hasUnknown()) return .unsupported;
+    if(host.server_ids.contains(m.name.slice())) return .duplicate;
+    if(host.server_count >= host.servers.len) return .out_of_memory;
+    if(m.actions.len > host.actions.len - host.action_count) return .out_of_memory;
+    if(m.state) |t| ir.validate(t) catch |e| return .fromError(e);
+    for (m.dependencies.items()) |dep| {
+        if(!dep.server.isValid() or dep.server.len == 0) return .invalid_arg;
+    }
+
+    const actions = m.actions.items();
+    var has_lifecycle = false;
+    for (actions, 0..) |*a, i| {
+        if(!a.name.isValid() or a.name.len == 0 or a.func == null) return .invalid_arg;
+        if(a.flags.hasUnknown()) return .unsupported;
+        if(a.arg) |t| ir.validate(t) catch |e| return .fromError(e);
+        if(a.ret) |t| ir.validate(t) catch |e| return .fromError(e);
+        for (actions[0..i]) |*prev| {
+            if(prev.name.eql(a.name)) return .duplicate;
+        }
+        has_lifecycle = has_lifecycle or a.flags.lifecycle;
+    }
+
+    const copy = copyServer(host.arena.allocator(), m) catch return .out_of_memory;
+
+    host.server_cold.ensureUnusedCapacity(host.gpa, 1) catch return .out_of_memory;
+    host.action_cold.ensureUnusedCapacity(host.gpa, actions.len) catch return .out_of_memory;
+    host.server_ids.ensureUnusedCapacity(host.gpa, 1) catch return .out_of_memory;
+    var action_ids: std.StringArrayHashMapUnmanaged(abi.ActionId) = .empty;
+    action_ids.ensureTotalCapacity(host.gpa, actions.len) catch return .out_of_memory;
+
+    var state: ?*anyopaque = null;
+    if(copy.state) |t| {
+        if(t.size != 0) {
+            const p = host.gpa.rawAlloc(t.size, .fromByteUnits(t.alignment), @returnAddress()) orelse {
+                action_ids.deinit(host.gpa);
+                return .out_of_memory;
+            };
+            if(copy.state_default) |d| @memcpy(p[0..t.size], @as([*]const u8, @ptrCast(d))) else @memset(p[0..t.size], 0);
+            state = p;
+        }
+    }
+
+    const sid: abi.ServerId = @enumFromInt(host.server_count);
+    for (copy.actions.items()) |*a| {
+        action_ids.putAssumeCapacity(a.name.slice(), .{.server = sid, .action = @enumFromInt(host.action_count)});
+        host.actions[host.action_count] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret)};
+        host.action_cold.appendAssumeCapacity(.{.manifest = a.*});
+        host.action_count += 1;
+    }
+    host.servers[host.server_count] = .{.state = state, .state_hash = .of(copy.state)};
+    host.server_cold.appendAssumeCapacity(.{.manifest = copy, .action_ids = action_ids, .alive = .init(false)});
+    host.server_ids.putAssumeCapacity(copy.name.slice(), sid);
+    host.server_count += 1;
+
+    if(!has_lifecycle) host.markAlive(sid);
+    return .ok;
+}
+
+fn copyServer(a: std.mem.Allocator, m: *const abi.ServerManifest) std.mem.Allocator.Error!abi.ServerManifest {
+    var out = m.*;
+    out.name = try copyName(a, m.name);
+    out.state = try copyStruct(a, m.state);
+    out.state_default = try copyDefault(a, m.state, m.state_default);
+
+    const deps = try a.dupe(abi.Dependency, m.dependencies.items());
+    for (deps) |*d| d.server = try copyName(a, d.server);
+    out.dependencies = .from(deps);
+
+    const actions = try a.dupe(abi.ActionManifest, m.actions.items());
+    for (actions) |*act| {
+        act.name = try copyName(a, act.name);
+        act.arg_default = try copyDefault(a, act.arg, act.arg_default);
+        act.arg = try copyStruct(a, act.arg);
+        act.ret = try copyStruct(a, act.ret);
+    }
+    out.actions = .from(actions);
+    return out;
+}
+
+fn copyName(a: std.mem.Allocator, n: abi.Name) std.mem.Allocator.Error!abi.Name {
+    return .from(try a.dupe(u8, n.slice()));
+}
+
+fn copyStruct(a: std.mem.Allocator, s: ?*const abi.Struct) std.mem.Allocator.Error!?*const abi.Struct {
+    const t = s orelse return null;
+    const fields = try a.dupe(abi.Field, t.fields.items());
+    for (fields) |*f| f.name = try copyName(a, f.name);
+    const out = try a.create(abi.Struct);
+    out.* = .{.name = try copyName(a, t.name), .size = t.size, .alignment = t.alignment, .fields = .from(fields)};
+    return out;
+}
+
+fn copyDefault(a: std.mem.Allocator, s: ?*const abi.Struct, default: ?*const anyopaque) std.mem.Allocator.Error!?*const anyopaque {
+    const t = s orelse return null;
+    const d = default orelse return null;
+    if(t.size == 0) return null;
+    const p = a.rawAlloc(t.size, .fromByteUnits(t.alignment), @returnAddress()) orelse return error.OutOfMemory;
+    @memcpy(p[0..t.size], @as([*]const u8, @ptrCast(d)));
+    return p;
+}
+
+const builder_template: abi.Builder = .{
+    .abi = .abi,
+    .ctx = null,
+    .register_server = registerServer,
 };

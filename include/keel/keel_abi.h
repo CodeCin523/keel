@@ -389,6 +389,7 @@ struct KeelRuntime {
     KeelLastErrorFn last_error;
 };
 
+/* The manifest and everything it points to (except functions) only needs to live until register_server returns. */
 typedef KeelOutcome (*KeelRegisterServerFn)(const KeelBuilder *b, const KeelServerManifest *m);
 // later : typedef KeelOutcome (*KeelOverwriteServerFn)(const KeelBuilder *b, const KeelServerManifest *m);
 // maybe? : typedef KeelOutcome (*KeelOverwriteActionFn)(const KeelBuilder *b, const KeelDependency server, const KeelActionManifest *m);

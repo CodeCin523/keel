@@ -3,7 +3,7 @@ const abi = @import("abi.zig");
 
 const Rt = @This();
 
-raw: *const abi.Runtime = null,
+raw: *const abi.Runtime,
 
 
 
@@ -25,4 +25,6 @@ pub fn findActionDyn(rt: *Rt, sid: abi.ServerId, name : []u8) ?abi.ActionId {
     return aid;
 }
 
-pub fn callIrDyn(rt: *Rt, aid : abi.ActionId) void {}
+pub fn callIrDyn(rt: *Rt, aid : abi.ActionId) void {
+    _ = .{rt, aid};
+}

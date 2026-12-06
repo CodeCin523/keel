@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/host/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{.{.name = "keel", .module = keel}},
     });
 
