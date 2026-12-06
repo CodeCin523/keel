@@ -7,3 +7,7 @@ pub const isSlice = abi.isSlice;
 pub const ServerId = abi.ServerId;
 pub const ActionId = abi.ActionId;
 pub const Outcome = abi.Outcome;
+
+test {
+    _ = @import("abi.zig");
+}

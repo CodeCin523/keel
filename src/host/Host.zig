@@ -1,5 +1,5 @@
 const std = @import("std");
-const abi = @import("abi.zig");
+const abi = @import("keel").abi;
 const ir = @import("ir.zig");
 
 const Host = @This();
