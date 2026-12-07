@@ -1,7 +1,7 @@
 const std = @import("std");
 const keel = @import("keel");
 const Host = @import("keel_host").Host;
-const Counter = @import("counter").Counter;
+const Counter = @import("counter");
 const Math = @import("math");
 const options = @import("options");
 

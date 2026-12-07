@@ -41,13 +41,12 @@ pub fn Direct(comptime A: type) type {
 pub fn server(rt: Rt, comptime S: type) abi.Error!Sid(S) {
     var sid: abi.ServerId = .invalid;
     try rt.raw.find_server(rt.raw, .from(S.keel_name), &sid).check();
-    var state: ?*const anyopaque = null;
-    try rt.raw.server_read(rt.raw, sid, field.Describe(S).hash, &state).check();
     return .{.id = sid};
 }
 
 pub fn read(rt: Rt, sid: anytype) abi.Error!*const @TypeOf(sid).Server {
     const S = @TypeOf(sid).Server;
+    if(comptime !isPinned(S)) @compileError("keel: the state of `" ++ @typeName(S) ++ "` is private, only pinned servers can be read directly");
     var state: ?*const anyopaque = null;
     try rt.raw.server_read(rt.raw, sid.id, field.Describe(S).hash, &state).check();
     return if(@sizeOf(S) == 0) &zero(S).value else @ptrCast(@alignCast(state.?));
@@ -55,6 +54,7 @@ pub fn read(rt: Rt, sid: anytype) abi.Error!*const @TypeOf(sid).Server {
 
 pub fn write(rt: Rt, sid: anytype) abi.Error!*@TypeOf(sid).Server {
     const S = @TypeOf(sid).Server;
+    if(comptime !isPinned(S)) @compileError("keel: the state of `" ++ @typeName(S) ++ "` is private, only pinned servers can be written directly");
     var state: ?*anyopaque = null;
     try rt.raw.server_write(rt.raw, sid.id, field.Describe(S).hash, &state).check();
     return if(@sizeOf(S) == 0) &zero(S).value else @ptrCast(@alignCast(state.?));
@@ -113,6 +113,10 @@ fn invokeDirect(rt: Rt, d: anytype, args: ArgOf(@TypeOf(d).Action)) CallError(@T
     const ret_ptr: ?*anyopaque = if(A.RetWire != null) &wire else null;
     try errors.outcomeError(A.Server, CallError(A), d.func(d.state, rt.raw, arg_ptr, ret_ptr));
     return if(A.Ret) |T| actions.fromWire(T, wire) else {};
+}
+
+fn isPinned(comptime S: type) bool {
+    return @hasDecl(S, "keel_flags") and S.keel_flags.pinned;
 }
 
 fn ActionOf(comptime S: type, comptime name: anytype) type {

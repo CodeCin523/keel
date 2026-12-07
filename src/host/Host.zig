@@ -18,6 +18,7 @@ pub const Options = struct {
 const State = enum {
     building,
     running,
+    patching,
     failed,
 };
 
@@ -38,6 +39,25 @@ const ServerCold = struct {
     manifest: abi.ServerManifest,
     action_ids: std.StringArrayHashMapUnmanaged(abi.ActionId),
     alive: std.atomic.Value(bool),
+    package: u16,
+};
+
+const Library = struct {
+    file: []const u8,
+    hash: u64,
+    package: abi.Name,
+    version: abi.Version,
+    images: u32,
+};
+
+const Retired = struct {
+    layout: ?*const abi.Struct,
+    state: ?*anyopaque,
+};
+
+const Prepared = struct {
+    action_ids: std.StringArrayHashMapUnmanaged(abi.ActionId),
+    state: ?*anyopaque,
 };
 
 actions: []ActionHot,
@@ -65,6 +85,10 @@ live_contexts: if(safety) u32 else void,
 state: State,
 builder: abi.Builder,
 libraries: std.ArrayList(std.DynLib),
+records: std.ArrayList(Library),
+retired: std.ArrayList(Retired),
+current_package: u16,
+staging: ?*std.ArrayList(abi.ServerManifest),
 arena: std.heap.ArenaAllocator,
 
 
@@ -101,6 +125,10 @@ pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !
         .state = .building,
         .builder = builder_template,
         .libraries = .empty,
+        .records = .empty,
+        .retired = .empty,
+        .current_package = 0,
+        .staging = null,
         .arena = .init(gpa),
     };
     host.builder.ctx = host;
@@ -122,6 +150,8 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
         lib: std.DynLib,
         manifest: *const abi.PackageManifest,
         build: abi.BuildFn,
+        file: []const u8,
+        hash: u64,
         done: bool,
     };
     var packages: std.ArrayList(Package) = .empty;
@@ -133,17 +163,18 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
     defer dir.close(host.io);
     var it = dir.iterate();
     while(try it.next(host.io)) |entry| {
-        if(entry.kind != .file and entry.kind != .sym_link) continue;
-        if(!std.mem.endsWith(u8, entry.name, comptime builtin.target.dynamicLibSuffix())) continue;
+        if(!isLibrary(entry)) continue;
         errdefer host.main.setError(entry.name);
 
+        const hash = try host.hashFile(dir, entry.name);
+        const file = try host.arena.allocator().dupe(u8, entry.name);
         const path = try std.fs.path.join(host.gpa, &.{dir_path, entry.name});
         defer host.gpa.free(path);
         var lib = try std.DynLib.open(path);
         errdefer lib.close();
         const manifest = lib.lookup(*const abi.PackageManifest, abi.export_symbol_package) orelse return error.MissingSymbol;
         const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
-        try packages.append(host.gpa, .{.lib = lib, .manifest = manifest, .build = build_fn, .done = false});
+        try packages.append(host.gpa, .{.lib = lib, .manifest = manifest, .build = build_fn, .file = file, .hash = hash, .done = false});
     }
 
     const list = packages.items;
@@ -181,10 +212,12 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
     }
 
     try host.libraries.ensureUnusedCapacity(host.gpa, list.len);
+    try host.records.ensureUnusedCapacity(host.gpa, list.len);
     for (list) |p| host.libraries.appendAssumeCapacity(p.lib);
     owned = true;
 
     for (order) |i| {
+        host.current_package = try host.addRecord(list[i].file, list[i].hash, list[i].manifest);
         list[i].build(&host.builder).check() catch |e| {
             host.state = .failed;
             host.main.setError(list[i].manifest.name.slice());
@@ -199,15 +232,270 @@ pub fn start(host: *Host) keel.Runtime {
     return .{.raw = &host.main.runtime};
 }
 
+pub fn patch(host: *Host, dir_path: []const u8) !void {
+    std.debug.assert(host.state == .running);
+    if(safety) {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        std.debug.assert(host.live_contexts == 0);
+        const owner = host.main.owner.load(.monotonic);
+        std.debug.assert(owner == 0 or owner == std.Thread.getCurrentId());
+    }
+    host.main.last_error_len = 0;
+
+    var dir = try std.Io.Dir.cwd().openDir(host.io, dir_path, .{.iterate = true});
+    defer dir.close(host.io);
+
+    var files: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (files.items) |f| host.gpa.free(f);
+        files.deinit(host.gpa);
+    }
+    var it = dir.iterate();
+    while(try it.next(host.io)) |entry| {
+        if(!isLibrary(entry)) continue;
+        const name = try host.gpa.dupe(u8, entry.name);
+        errdefer host.gpa.free(name);
+        try files.append(host.gpa, name);
+    }
+
+    for (files.items) |file| {
+        errdefer if(host.main.last_error_len == 0) host.main.setError(file);
+        const hash = try host.hashFile(dir, file);
+        if(host.findRecord(file)) |ri| {
+            if(host.records.items[ri].hash != hash) try host.reload(dir, dir_path, ri, hash);
+        } else try host.loadNew(dir_path, file, hash);
+    }
+}
+
+fn loadNew(host: *Host, dir_path: []const u8, file: []const u8, hash: u64) !void {
+    const path = try std.fs.path.join(host.gpa, &.{dir_path, file});
+    defer host.gpa.free(path);
+    var lib = try std.DynLib.open(path);
+    var keep = false;
+    defer if(!keep) lib.close();
+    const manifest = lib.lookup(*const abi.PackageManifest, abi.export_symbol_package) orelse return error.MissingSymbol;
+    const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
+
+    if(!manifest.name.isValid() or manifest.name.len == 0 or !manifest.dependencies.isValid()) return error.InvalidArg;
+    if(!abi.Version.abi.satisfies(manifest.abi)) return error.Version;
+    for (host.records.items) |r| {
+        if(r.package.eql(manifest.name)) return error.Duplicate;
+    }
+    for (manifest.dependencies.items()) |dep| {
+        const r = for (host.records.items) |r| {
+            if(r.package.eql(dep.server)) break r;
+        } else return error.NotFound;
+        if(!r.version.satisfies(dep.want)) return error.Version;
+    }
+
+    try host.libraries.ensureUnusedCapacity(host.gpa, 1);
+    host.current_package = try host.addRecord(file, hash, manifest);
+    host.libraries.appendAssumeCapacity(lib);
+    keep = true;
+
+    host.state = .patching;
+    const outcome = build_fn(&host.builder);
+    host.state = if(outcome.isOk()) .running else .failed;
+    try outcome.check();
+}
+
+fn reload(host: *Host, dir: std.Io.Dir, dir_path: []const u8, ri: u16, hash: u64) !void {
+    const rec = &host.records.items[ri];
+    try dir.createDirPath(host.io, ".keel");
+    const copy_name = try std.fmt.allocPrint(host.gpa, ".keel/{s}.{d}", .{rec.file, rec.images + 1});
+    defer host.gpa.free(copy_name);
+    try std.Io.Dir.copyFile(dir, rec.file, dir, copy_name, host.io, .{});
+    const path = try std.fs.path.join(host.gpa, &.{dir_path, copy_name});
+    defer host.gpa.free(path);
+
+    var lib = try std.DynLib.open(path);
+    var keep = false;
+    defer if(!keep) lib.close();
+    const manifest = lib.lookup(*const abi.PackageManifest, abi.export_symbol_package) orelse return error.MissingSymbol;
+    const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
+    if(!abi.Version.abi.satisfies(manifest.abi)) return error.Version;
+    if(!manifest.name.eql(rec.package)) return error.InvalidArg;
+
+    var staged: std.ArrayList(abi.ServerManifest) = .empty;
+    defer staged.deinit(host.gpa);
+    host.staging = &staged;
+    host.state = .patching;
+    const outcome = build_fn(&host.builder);
+    host.staging = null;
+    host.state = .running;
+    try outcome.check();
+
+    try host.libraries.ensureUnusedCapacity(host.gpa, 1);
+    try host.applyReload(ri, staged.items);
+    host.libraries.appendAssumeCapacity(lib);
+    keep = true;
+    rec.hash = hash;
+    rec.version = manifest.version;
+    rec.images += 1;
+}
+
+const Plan = struct {
+    manifest: *const abi.ServerManifest,
+    sid: ?abi.ServerId,
+    added: usize,
+    moved: bool,
+    state: ?*anyopaque,
+    prepared: ?Prepared,
+};
+
+fn applyReload(host: *Host, ri: u16, staged: []const abi.ServerManifest) !void {
+    for (host.server_cold.items) |*cold| {
+        if(cold.package != ri) continue;
+        for (staged) |*m| {
+            if(m.name.eql(cold.manifest.name)) break;
+        } else {
+            host.main.setError(cold.manifest.name.slice());
+            return error.NotFound;
+        }
+    }
+
+    var plans: std.ArrayList(Plan) = .empty;
+    defer plans.deinit(host.gpa);
+    errdefer for (plans.items) |*p| host.dropPlan(p);
+    try plans.ensureTotalCapacity(host.gpa, staged.len);
+
+    var new_servers: usize = 0;
+    var new_actions: usize = 0;
+    var moved: usize = 0;
+    for (staged) |*m| {
+        errdefer if(host.main.last_error_len == 0) host.main.setError(m.name.slice());
+        const sid = host.server_ids.get(m.name.slice()) orelse {
+            new_servers += 1;
+            new_actions += m.actions.len;
+            plans.appendAssumeCapacity(.{.manifest = m, .sid = null, .added = m.actions.len, .moved = false, .state = null, .prepared = null});
+            continue;
+        };
+        const i = @intFromEnum(sid);
+        const cold = &host.server_cold.items[i];
+        if(cold.package != ri) return error.Duplicate;
+        if(cold.manifest.flags.pinned or m.flags.pinned) return error.Unsupported;
+        const added = try checkActions(cold, m);
+        try host.checkDependents(m);
+        if(cold.alive.load(.acquire)) try host.checkDependencies(m);
+        new_actions += added;
+
+        plans.appendAssumeCapacity(.{.manifest = m, .sid = sid, .added = added, .moved = false, .state = null, .prepared = null});
+        if(abi.StructHash.of(m.state) != host.servers[i].state_hash) {
+            const plan = &plans.items[plans.items.len - 1];
+            plan.state = try host.allocState(m.state, m.state_default);
+            plan.moved = true;
+            moved += 1;
+            try migrateState(cold.manifest.state, host.servers[i].state, m.state, plan.state);
+        }
+    }
+
+    if(host.server_count + new_servers > host.servers.len) return error.OutOfMemory;
+    if(host.action_count + new_actions > host.actions.len) return error.OutOfMemory;
+    try host.server_cold.ensureUnusedCapacity(host.gpa, new_servers);
+    try host.server_ids.ensureUnusedCapacity(host.gpa, new_servers);
+    try host.action_cold.ensureUnusedCapacity(host.gpa, new_actions);
+    try host.retired.ensureUnusedCapacity(host.gpa, moved);
+    var patched: std.ArrayList(abi.ServerId) = .empty;
+    defer patched.deinit(host.gpa);
+    try patched.ensureTotalCapacity(host.gpa, staged.len);
+    for (plans.items) |*p| {
+        if(p.sid) |sid| {
+            try host.server_cold.items[@intFromEnum(sid)].action_ids.ensureUnusedCapacity(host.gpa, p.added);
+        } else p.prepared = try host.prepareServer(p.manifest);
+    }
+
+    for (plans.items) |*p| {
+        const sid = p.sid orelse {
+            host.commitServer(p.manifest.*, p.prepared.?, ri);
+            p.prepared = null;
+            continue;
+        };
+        const i = @intFromEnum(sid);
+        const cold = &host.server_cold.items[i];
+        for (p.manifest.actions.items()) |*a| {
+            if(cold.action_ids.get(a.name.slice())) |aid| {
+                const ai = @intFromEnum(aid.action);
+                host.actions[ai] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret)};
+                host.action_cold.items[ai].manifest = a.*;
+            } else host.addAction(&cold.action_ids, sid, a);
+        }
+        if(p.moved) {
+            host.retired.appendAssumeCapacity(.{.layout = cold.manifest.state, .state = host.servers[i].state});
+            host.servers[i] = .{.state = p.state, .state_hash = .of(p.manifest.state)};
+            p.state = null;
+        }
+        cold.manifest = p.manifest.*;
+        patched.appendAssumeCapacity(sid);
+    }
+
+    const rt = &host.main.runtime;
+    for (patched.items) |sid| host.callPatch(sid, rt);
+}
+
+fn dropPlan(host: *Host, p: *Plan) void {
+    host.freeState(p.manifest.state, p.state);
+    if(p.prepared) |*prepared| host.dropPrepared(p.manifest, prepared);
+}
+
+fn checkActions(cold: *const ServerCold, m: *const abi.ServerManifest) abi.Error!usize {
+    const actions = m.actions.items();
+    for (cold.manifest.actions.items()) |*old| {
+        const new = for (actions) |*a| {
+            if(a.name.eql(old.name)) break a;
+        } else return error.NotFound;
+        if(new.flags.lifecycle != old.flags.lifecycle) return error.TypeMismatch;
+    }
+    var added: usize = 0;
+    for (actions) |*a| {
+        if(!cold.action_ids.contains(a.name.slice())) added += 1;
+    }
+    return added;
+}
+
+fn checkDependents(host: *Host, m: *const abi.ServerManifest) abi.Error!void {
+    for (host.server_cold.items) |*c| {
+        if(!c.alive.load(.acquire)) continue;
+        for (c.manifest.dependencies.items()) |dep| {
+            if(dep.server.eql(m.name) and !m.version.satisfies(dep.want)) return error.Version;
+        }
+    }
+}
+
+fn checkDependencies(host: *Host, m: *const abi.ServerManifest) abi.Error!void {
+    for (m.dependencies.items()) |dep| {
+        const sid = host.server_ids.get(dep.server.slice()) orelse return error.NotFound;
+        const d = &host.server_cold.items[@intFromEnum(sid)];
+        if(!d.manifest.version.satisfies(dep.want)) return error.Version;
+        if(!d.alive.load(.acquire)) return error.NotAlive;
+    }
+}
+
+fn migrateState(old: ?*const abi.Struct, old_state: ?*anyopaque, new: ?*const abi.Struct, new_state: ?*anyopaque) abi.Error!void {
+    const os = old orelse return;
+    const ns = new orelse return;
+    const ob: []const u8 = if(old_state) |p| @as([*]const u8, @ptrCast(p))[0..os.size] else &.{};
+    const nb: []u8 = if(new_state) |p| @as([*]u8, @ptrCast(p))[0..ns.size] else &.{};
+    try ir.migrate(os, ob, ns, nb);
+}
+
+fn callPatch(host: *Host, sid: abi.ServerId, rt: *const abi.Runtime) void {
+    const i = @intFromEnum(sid);
+    const cold = &host.server_cold.items[i];
+    if(!cold.alive.load(.acquire)) return;
+    if(cold.manifest.patch) |f| f(host.servers[i].state, rt);
+}
+
 pub fn deinit(host: *Host) void {
     host.deinitServers();
 
     for (host.server_cold.items, 0..) |*cold, i| {
-        if(cold.manifest.state) |t| {
-            if(host.servers[i].state) |p| host.gpa.rawFree(@as([*]u8, @ptrCast(p))[0..t.size], .fromByteUnits(t.alignment), @returnAddress());
-        }
+        host.freeState(cold.manifest.state, host.servers[i].state);
         cold.action_ids.deinit(host.gpa);
     }
+    for (host.retired.items) |r| host.freeState(r.layout, r.state);
+    host.retired.deinit(host.gpa);
+    host.records.deinit(host.gpa);
     host.server_cold.deinit(host.gpa);
     host.action_cold.deinit(host.gpa);
     host.server_ids.deinit(host.gpa);
@@ -237,6 +525,36 @@ fn findPackage(list: anytype, name: abi.Name) ?@TypeOf(&list[0]) {
     return null;
 }
 
+fn isLibrary(entry: std.Io.Dir.Entry) bool {
+    if(entry.kind != .file and entry.kind != .sym_link) return false;
+    return std.mem.endsWith(u8, entry.name, comptime builtin.target.dynamicLibSuffix());
+}
+
+fn hashFile(host: *Host, dir: std.Io.Dir, file: []const u8) !u64 {
+    const bytes = try dir.readFileAlloc(host.io, file, host.gpa, .unlimited);
+    defer host.gpa.free(bytes);
+    return std.hash.Wyhash.hash(0, bytes);
+}
+
+fn addRecord(host: *Host, file: []const u8, hash: u64, m: *const abi.PackageManifest) !u16 {
+    const a = host.arena.allocator();
+    try host.records.append(host.gpa, .{
+        .file = try a.dupe(u8, file),
+        .hash = hash,
+        .package = try copyName(a, m.name),
+        .version = m.version,
+        .images = 0,
+    });
+    return @intCast(host.records.items.len - 1);
+}
+
+fn findRecord(host: *Host, file: []const u8) ?u16 {
+    for (host.records.items, 0..) |r, i| {
+        if(std.mem.eql(u8, r.file, file)) return @intCast(i);
+    }
+    return null;
+}
+
 
 // ################################################################################ //
 // # SERVERS                                                                      # //
@@ -259,6 +577,57 @@ pub fn deinitServers(host: *Host) void {
         cold.alive.store(false, .release);
         if(cold.manifest.deinit) |d| d(host.servers[sid].state, rt);
     }
+}
+
+fn prepareServer(host: *Host, m: *const abi.ServerManifest) std.mem.Allocator.Error!Prepared {
+    try host.server_cold.ensureUnusedCapacity(host.gpa, 1);
+    try host.action_cold.ensureUnusedCapacity(host.gpa, m.actions.len);
+    try host.server_ids.ensureUnusedCapacity(host.gpa, 1);
+    var action_ids: std.StringArrayHashMapUnmanaged(abi.ActionId) = .empty;
+    try action_ids.ensureTotalCapacity(host.gpa, m.actions.len);
+    errdefer action_ids.deinit(host.gpa);
+    return .{.action_ids = action_ids, .state = try host.allocState(m.state, m.state_default)};
+}
+
+fn dropPrepared(host: *Host, m: *const abi.ServerManifest, prepared: *Prepared) void {
+    prepared.action_ids.deinit(host.gpa);
+    host.freeState(m.state, prepared.state);
+}
+
+fn commitServer(host: *Host, m: abi.ServerManifest, prepared: Prepared, package: u16) void {
+    var p = prepared;
+    const sid: abi.ServerId = @enumFromInt(host.server_count);
+    var has_lifecycle = false;
+    for (m.actions.items()) |*a| {
+        host.addAction(&p.action_ids, sid, a);
+        has_lifecycle = has_lifecycle or a.flags.lifecycle;
+    }
+    host.servers[host.server_count] = .{.state = p.state, .state_hash = .of(m.state)};
+    host.server_cold.appendAssumeCapacity(.{.manifest = m, .action_ids = p.action_ids, .alive = .init(false), .package = package});
+    host.server_ids.putAssumeCapacity(m.name.slice(), sid);
+    host.server_count += 1;
+    if(!has_lifecycle) host.markAlive(sid);
+}
+
+fn addAction(host: *Host, ids: *std.StringArrayHashMapUnmanaged(abi.ActionId), sid: abi.ServerId, a: *const abi.ActionManifest) void {
+    ids.putAssumeCapacity(a.name.slice(), .{.server = sid, .action = @enumFromInt(host.action_count)});
+    host.actions[host.action_count] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret)};
+    host.action_cold.appendAssumeCapacity(.{.manifest = a.*});
+    host.action_count += 1;
+}
+
+fn allocState(host: *Host, layout: ?*const abi.Struct, default: ?*const anyopaque) std.mem.Allocator.Error!?*anyopaque {
+    const t = layout orelse return null;
+    if(t.size == 0) return null;
+    const p = host.gpa.rawAlloc(t.size, .fromByteUnits(t.alignment), @returnAddress()) orelse return error.OutOfMemory;
+    if(default) |d| @memcpy(p[0..t.size], @as([*]const u8, @ptrCast(d))) else @memset(p[0..t.size], 0);
+    return p;
+}
+
+fn freeState(host: *Host, layout: ?*const abi.Struct, state: ?*anyopaque) void {
+    const t = layout orelse return;
+    const p = state orelse return;
+    host.gpa.rawFree(@as([*]u8, @ptrCast(p))[0..t.size], .fromByteUnits(t.alignment), @returnAddress());
 }
 
 fn markAlive(host: *Host, server: abi.ServerId) void {
@@ -500,6 +869,7 @@ fn serverWrite(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructH
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     const o = out orelse return if(safety) .invalid_arg else unreachable;
     const hot = ctx.getServer(server) orelse return .invalid_arg;
+    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .unsupported;
     if(hot.state_hash != state) return .type_mismatch;
 
     o.* = hot.state;
@@ -509,6 +879,7 @@ fn serverRead(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructHa
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     const o = out orelse return if(safety) .invalid_arg else unreachable;
     const hot = ctx.getServer(server) orelse return .invalid_arg;
+    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .unsupported;
     if(hot.state_hash != state) return .type_mismatch;
 
     o.* = hot.state;
@@ -705,21 +1076,17 @@ fn registerServer(b: ?*const abi.Builder, manifest: ?*const abi.ServerManifest) 
     const bld = b orelse return if(safety) .invalid_arg else unreachable;
     const host: *Host = @constCast(@as(*const Host, @fieldParentPtr("builder", bld)));
     if(safety and bld.ctx != @as(?*anyopaque, host)) return .invalid_arg;
-    if(safety and host.state != .building) return .bad_state;
+    if(safety and host.state != .building and host.state != .patching) return .bad_state;
     const m = manifest orelse return if(safety) .invalid_arg else unreachable;
 
     if(!m.name.isValid() or m.name.len == 0 or !m.actions.isValid() or !m.dependencies.isValid()) return .invalid_arg;
     if(m.flags.hasUnknown()) return .unsupported;
-    if(host.server_ids.contains(m.name.slice())) return .duplicate;
-    if(host.server_count >= host.servers.len) return .out_of_memory;
-    if(m.actions.len > host.actions.len - host.action_count) return .out_of_memory;
     if(m.state) |t| ir.validate(t) catch |e| return .fromError(e);
     for (m.dependencies.items()) |dep| {
         if(!dep.server.isValid() or dep.server.len == 0) return .invalid_arg;
     }
 
     const actions = m.actions.items();
-    var has_lifecycle = false;
     for (actions, 0..) |*a, i| {
         if(!a.name.isValid() or a.name.len == 0 or a.func == null) return .invalid_arg;
         if(a.flags.hasUnknown()) return .unsupported;
@@ -728,42 +1095,22 @@ fn registerServer(b: ?*const abi.Builder, manifest: ?*const abi.ServerManifest) 
         for (actions[0..i]) |*prev| {
             if(prev.name.eql(a.name)) return .duplicate;
         }
-        has_lifecycle = has_lifecycle or a.flags.lifecycle;
     }
 
     const copy = copyServer(host.arena.allocator(), m) catch return .out_of_memory;
-
-    host.server_cold.ensureUnusedCapacity(host.gpa, 1) catch return .out_of_memory;
-    host.action_cold.ensureUnusedCapacity(host.gpa, actions.len) catch return .out_of_memory;
-    host.server_ids.ensureUnusedCapacity(host.gpa, 1) catch return .out_of_memory;
-    var action_ids: std.StringArrayHashMapUnmanaged(abi.ActionId) = .empty;
-    action_ids.ensureTotalCapacity(host.gpa, actions.len) catch return .out_of_memory;
-
-    var state: ?*anyopaque = null;
-    if(copy.state) |t| {
-        if(t.size != 0) {
-            const p = host.gpa.rawAlloc(t.size, .fromByteUnits(t.alignment), @returnAddress()) orelse {
-                action_ids.deinit(host.gpa);
-                return .out_of_memory;
-            };
-            if(copy.state_default) |d| @memcpy(p[0..t.size], @as([*]const u8, @ptrCast(d))) else @memset(p[0..t.size], 0);
-            state = p;
+    if(host.staging) |staged| {
+        for (staged.items) |*other| {
+            if(other.name.eql(copy.name)) return .duplicate;
         }
+        staged.append(host.gpa, copy) catch return .out_of_memory;
+        return .ok;
     }
 
-    const sid: abi.ServerId = @enumFromInt(host.server_count);
-    for (copy.actions.items()) |*a| {
-        action_ids.putAssumeCapacity(a.name.slice(), .{.server = sid, .action = @enumFromInt(host.action_count)});
-        host.actions[host.action_count] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret)};
-        host.action_cold.appendAssumeCapacity(.{.manifest = a.*});
-        host.action_count += 1;
-    }
-    host.servers[host.server_count] = .{.state = state, .state_hash = .of(copy.state)};
-    host.server_cold.appendAssumeCapacity(.{.manifest = copy, .action_ids = action_ids, .alive = .init(false)});
-    host.server_ids.putAssumeCapacity(copy.name.slice(), sid);
-    host.server_count += 1;
-
-    if(!has_lifecycle) host.markAlive(sid);
+    if(host.server_ids.contains(copy.name.slice())) return .duplicate;
+    if(host.server_count >= host.servers.len) return .out_of_memory;
+    if(actions.len > host.actions.len - host.action_count) return .out_of_memory;
+    const prepared = host.prepareServer(&copy) catch return .out_of_memory;
+    host.commitServer(copy, prepared, host.current_package);
     return .ok;
 }
 

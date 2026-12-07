@@ -1,11 +1,11 @@
 const keel = @import("keel");
-const Counter = @import("Counter.zig");
+const Counter = @import("counter");
 
 const Forwarder = @This();
 
 pub const keel_name = "forwarder";
 pub const keel_version = keel.Version.init(0, 1, 0);
-pub const keel_dependencies = .{Counter};
+pub const keel_dependencies = .{.{"counter", keel.Version.init(0, 1, 0)}};
 pub const keel_errors = .{error.Full};
 pub const keel_actions = .{
     .relay = keel.action(relay, .{}),

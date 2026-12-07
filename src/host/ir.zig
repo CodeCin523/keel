@@ -203,6 +203,44 @@ fn one(scratch: std.mem.Allocator, v: abi.Scalar) abi.Error![]const abi.Scalar {
 
 
 // ################################################################################ //
+// # MIGRATE                                                                      # //
+// ################################################################################ //
+
+/// `new_bytes` already holds the new defaults; fields missing from `old` keep them.
+pub fn migrate(old: *const abi.Struct, old_bytes: []const u8, new: *const abi.Struct, new_bytes: []u8) abi.Error!void {
+    if(old_bytes.len != old.size or new_bytes.len != new.size) return error.InvalidArg;
+    for (new.fields.items()) |*nf| {
+        const of = findField(old, nf.name) orelse continue;
+        try migrateField(of, old_bytes[of.offset..], nf, new_bytes[nf.offset..]);
+    }
+}
+
+fn migrateField(of: *const abi.Field, src: []const u8, nf: *const abi.Field, dst: []u8) abi.Error!void {
+    if(of.kind == nf.kind and of.shape == nf.shape and of.size == nf.size and of.count == nf.count) {
+        const n = nf.footprint().?;
+        @memcpy(dst[0..n], src[0..n]);
+        return;
+    }
+    if(of.shape != nf.shape or of.kind == .@"opaque" or nf.kind == .@"opaque") return error.TypeMismatch;
+    if(nf.shape != .@"inline") return error.TypeMismatch;
+
+    if(nf.kind == .text or of.kind == .text) {
+        if(nf.kind != of.kind) return error.TypeMismatch;
+        const buf = src[0..of.count];
+        const len = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+        if(len > nf.count) return error.ValueRange;
+        @memcpy(dst[0..len], buf[0..len]);
+        @memset(dst[len..nf.count], 0);
+        return;
+    }
+
+    for (0..@min(of.count, nf.count)) |i| {
+        try writeScalar(nf.kind, nf.size, readScalar(of.kind, of.size, src[i * of.size ..]), dst[i * nf.size ..]);
+    }
+}
+
+
+// ################################################################################ //
 // # UTILS                                                                        # //
 // ################################################################################ //
 
@@ -368,4 +406,36 @@ test "round trip" {
     try decode(&sample, ir, std.mem.asBytes(&dst));
     dst.blob = src.blob;
     try testing.expectEqualSlices(u8, std.mem.asBytes(&src), std.mem.asBytes(&dst));
+}
+
+test "migrate" {
+    const Old = extern struct { a: u16 = 0, b: i32 = 0, gone: u8 = 0, name: [4]u8 = @splat(0) };
+    const New = extern struct { name: [8]u8 = @splat(0), b: i64 = 0, a: u64 = 0, fresh: u32 = 77 };
+    const of = [_]abi.Field{
+        .{.name = .from("a"), .offset = @offsetOf(Old, "a"), .size = 2, .count = 1, .kind = .uint, .shape = .@"inline"},
+        .{.name = .from("b"), .offset = @offsetOf(Old, "b"), .size = 4, .count = 1, .kind = .sint, .shape = .@"inline"},
+        .{.name = .from("gone"), .offset = @offsetOf(Old, "gone"), .size = 1, .count = 1, .kind = .uint, .shape = .@"inline"},
+        .{.name = .from("name"), .offset = @offsetOf(Old, "name"), .size = 1, .count = 4, .kind = .text, .shape = .@"inline"},
+    };
+    const nf = [_]abi.Field{
+        .{.name = .from("name"), .offset = @offsetOf(New, "name"), .size = 1, .count = 8, .kind = .text, .shape = .@"inline"},
+        .{.name = .from("b"), .offset = @offsetOf(New, "b"), .size = 8, .count = 1, .kind = .sint, .shape = .@"inline"},
+        .{.name = .from("a"), .offset = @offsetOf(New, "a"), .size = 8, .count = 1, .kind = .uint, .shape = .@"inline"},
+        .{.name = .from("fresh"), .offset = @offsetOf(New, "fresh"), .size = 4, .count = 1, .kind = .uint, .shape = .@"inline"},
+    };
+    const os: abi.Struct = .{.name = .from("Old"), .size = @sizeOf(Old), .alignment = @alignOf(Old), .fields = .from(&of)};
+    const ns: abi.Struct = .{.name = .from("New"), .size = @sizeOf(New), .alignment = @alignOf(New), .fields = .from(&nf)};
+
+    const old: Old = .{.a = 7, .b = -3, .gone = 9, .name = "kee\x00".*};
+    var new: New = .{};
+    try migrate(&os, std.mem.asBytes(&old), &ns, std.mem.asBytes(&new));
+    try testing.expectEqual(@as(u64, 7), new.a);
+    try testing.expectEqual(@as(i64, -3), new.b);
+    try testing.expectEqual(@as(u32, 77), new.fresh);
+    try testing.expectEqualSlices(u8, "kee\x00\x00\x00\x00\x00", &new.name);
+
+    var bad = nf;
+    bad[1].kind = .float;
+    const bs: abi.Struct = .{.name = .from("New"), .size = @sizeOf(New), .alignment = @alignOf(New), .fields = .from(&bad)};
+    try testing.expectError(error.TypeMismatch, migrate(&os, std.mem.asBytes(&old), &bs, std.mem.asBytes(&new)));
 }

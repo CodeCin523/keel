@@ -26,24 +26,55 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("include", b.path("include"));
     b.installDirectory(.{.source_dir = b.path("include"), .install_dir = .header, .install_subdir = ""});
 
-    const plugins = b.addWriteFiles();
-    for ([_]struct { []const u8, []const u8 }{.{"counter", "examples/counter/package.zig"}, .{"math", "examples/math/package.zig"}}) |p| {
-        const lib = b.addLibrary(.{.name = p[0], .linkage = .dynamic, .root_module = b.createModule(.{
-            .root_source_file = b.path(p[1]),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{.name = "keel", .module = keel}},
-        })});
-        _ = plugins.addCopyFile(lib.getEmittedBin(), b.fmt("{s}{s}", .{p[0], target.result.dynamicLibSuffix()}));
-    }
+    const dyn = target.result.dynamicLibSuffix();
     const options = b.addOptions();
+    const plugins = b.addWriteFiles();
+
+    var counter: *std.Build.Module = undefined;
+    for (1..4) |variant| {
+        const counter_options = b.addOptions();
+        counter_options.addOption(u16, "variant", @intCast(variant));
+        const types = b.createModule(.{.root_source_file = b.path("examples/counter/Counter.zig"), .imports = &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "counter_options", .module = counter_options.createModule()},
+        }});
+        const lib = plugin(b, target, optimize, "counter", "examples/counter/package.zig", &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "counter", .module = types},
+        });
+        if(variant == 1) {
+            counter = types;
+            _ = plugins.addCopyFile(lib.getEmittedBin(), b.fmt("counter{s}", .{dyn}));
+        } else {
+            const dir = b.addWriteFiles();
+            _ = dir.addCopyFile(lib.getEmittedBin(), b.fmt("counter{s}", .{dyn}));
+            options.addOptionPathDirectory(b.fmt("counter_v{d}_dir", .{variant}), dir.getDirectory());
+        }
+    }
+
+    const forwarder = b.createModule(.{.root_source_file = b.path("examples/forwarder/Forwarder.zig"), .imports = &.{
+        .{.name = "keel", .module = keel},
+        .{.name = "counter", .module = counter},
+    }});
+    const math = b.createModule(.{.root_source_file = b.path("examples/math/Math.zig"), .imports = &.{.{.name = "keel", .module = keel}}});
+    for ([_]struct { []const u8, []const u8, *std.Build.Module }{
+        .{"forwarder", "examples/forwarder/package.zig", counter},
+        .{"math", "examples/math/package.zig", counter},
+    }) |p| {
+        const lib = plugin(b, target, optimize, p[0], p[1], &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "counter", .module = p[2]},
+        });
+        _ = plugins.addCopyFile(lib.getEmittedBin(), b.fmt("{s}{s}", .{p[0], dyn}));
+    }
     options.addOptionPathDirectory("plugins_dir", plugins.getDirectory());
 
     const example_imports: []const std.Build.Module.Import = &.{
         .{.name = "keel", .module = keel},
         .{.name = "keel_host", .module = keel_host},
-        .{.name = "counter", .module = b.createModule(.{.root_source_file = b.path("examples/counter/root.zig"), .imports = &.{.{.name = "keel", .module = keel}}})},
-        .{.name = "math", .module = b.createModule(.{.root_source_file = b.path("examples/math/Math.zig"), .imports = &.{.{.name = "keel", .module = keel}}})},
+        .{.name = "counter", .module = counter},
+        .{.name = "forwarder", .module = forwarder},
+        .{.name = "math", .module = math},
         .{.name = "options", .module = options.createModule()},
     };
 
@@ -84,4 +115,13 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&obj.step);
         check_step.dependOn(&obj.step);
     }
+}
+
+fn plugin(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, name: []const u8, root: []const u8, imports: []const std.Build.Module.Import) *std.Build.Step.Compile {
+    return b.addLibrary(.{.name = name, .linkage = .dynamic, .root_module = b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    })});
 }

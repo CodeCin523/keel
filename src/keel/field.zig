@@ -65,7 +65,7 @@ fn collect(comptime T: type, comptime prefix: []const u8, comptime base: u64) []
     const info = @typeInfo(T).@"struct";
     var out: []const abi.Field = &.{};
     for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
-        if(attrs.@"comptime") continue;
+        if(attrs.@"comptime" or F == void) continue;
         const path = prefix ++ name;
         const offset = base + @offsetOf(T, name);
 

@@ -333,6 +333,7 @@ typedef KeelOutcome (*KeelFindActionFn)(const KeelRuntime *rt, KeelServerId serv
 typedef KeelOutcome (*KeelServerInfoFn)(const KeelRuntime *rt, KeelServerId server, const KeelStruct **state, KeelVersion *version, KeelServerFlags *flags, uint8_t *alive);
 typedef KeelOutcome (*KeelActionInfoFn)(const KeelRuntime *rt, KeelActionId action, const KeelStruct **arg, const KeelStruct **ret, KeelActionFlags *flags);
 
+/* server_write, server_read and action_impl are for PINNED servers only: other states are private. */
 typedef KeelOutcome (*KeelServerWriteFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, void **out);
 typedef KeelOutcome (*KeelServerReadFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, const void **out);
 typedef KeelOutcome (*KeelActionImplFn)(const KeelRuntime *rt, KeelActionId action, KeelStructHash arg_hash, KeelStructHash ret_hash, KeelActionFn *out);

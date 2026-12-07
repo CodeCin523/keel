@@ -2,8 +2,8 @@ const std = @import("std");
 const keel = @import("keel");
 const abi = keel.abi;
 const Host = @import("keel_host").Host;
-const Counter = @import("counter").Counter;
-const Forwarder = @import("counter").Forwarder;
+const Counter = @import("counter");
+const Forwarder = @import("forwarder");
 const Math = @import("math");
 const options = @import("options");
 
@@ -29,11 +29,9 @@ test "typed runtime" {
 
     try rt.lifecycle(try rt.action(counter, .init), .{});
     try testing.expectEqual(@as(i64, 15), (try rt.call(add, .{.amount = 5})).total);
-    try testing.expectEqual(@as(i64, 15), (try rt.read(counter)).total);
     try testing.expectEqual(@as(i64, 15), (try rt.call(peek, .{})).total);
-    (try rt.write(counter)).total = 20;
-    try testing.expectEqual(@as(i64, 21), (try rt.call(add, .{})).total);
-    try testing.expectEqual(@as(u64, 21), try rt.call(try rt.action(counter, .count), .{}));
+    try testing.expectEqual(@as(i64, 16), (try rt.call(add, .{})).total);
+    try testing.expectEqual(@as(u64, 16), try rt.call(try rt.action(counter, .count), .{}));
 
     try testing.expectError(error.Full, rt.call(add, .{.amount = 1000}));
     try testing.expectEqualStrings("Full", rt.lastError());
@@ -43,7 +41,7 @@ test "typed runtime" {
     try testing.expectEqualStrings("", rt.lastError());
 
     const relay = try rt.action(try rt.server(Forwarder), .relay);
-    try testing.expectEqual(@as(i64, 23), (try rt.call(relay, .{.amount = 2})).total);
+    try testing.expectEqual(@as(i64, 18), (try rt.call(relay, .{.amount = 2})).total);
     try testing.expectError(error.Full, rt.call(relay, .{.amount = 1000}));
     try testing.expectEqualStrings("Full", rt.lastError());
 }
@@ -174,4 +172,57 @@ fn hasError(comptime T: type, comptime name: []const u8) bool {
         if(std.mem.eql(u8, n, name)) return true;
     }
     return false;
+}
+
+test "patch" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(testing.allocator, &.{".zig-cache", "tmp", &tmp.sub_path});
+    defer testing.allocator.free(dir);
+    const lib = comptime @import("builtin").target.dynamicLibSuffix();
+
+    var plugins = try std.Io.Dir.cwd().openDir(io, options.plugins_dir, .{});
+    defer plugins.close(io);
+    inline for (.{"counter", "forwarder", "math"}) |name| {
+        try std.Io.Dir.copyFile(plugins, name ++ lib, tmp.dir, name ++ lib, io, .{});
+    }
+
+    var host: Host = undefined;
+    try host.init(testing.allocator, io, .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer host.deinit();
+    try host.build(dir);
+    const rt = host.start();
+
+    const counter = try rt.server(Counter);
+    const add = try rt.action(counter, .add);
+    const patches = try rt.action(counter, .patches);
+    const relay = try rt.action(try rt.server(Forwarder), .relay);
+    try rt.lifecycle(try rt.action(counter, .init), .{});
+    try testing.expectEqual(@as(i64, 15), (try rt.call(add, .{.amount = 5})).total);
+
+    try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
+    try host.patch(dir);
+    try testing.expectEqual(@as(i64, 25), (try rt.call(add, .{.amount = 5})).total);
+    try testing.expectEqual(@as(u32, 1), try rt.call(patches, .{}));
+    try testing.expectEqual(keel.Version.init(0, 1, 2), (try rt.serverInfo(counter.id)).version);
+
+    try replace(io, options.counter_v3_dir, tmp.dir, "counter" ++ lib);
+    try host.patch(dir);
+    try testing.expectEqual(@as(i64, 27), (try rt.call(add, .{.amount = 1})).total);
+    try testing.expectEqual(@as(i64, 31), (try rt.call(relay, .{.amount = 2})).total);
+    try testing.expectEqual(@as(u32, 2), try rt.call(patches, .{}));
+    const state = (try rt.serverInfo(counter.id)).state.?;
+    try testing.expectEqualStrings("history", state.fields.items()[state.fields.len - 1].name.slice());
+
+    try host.patch(dir);
+    try testing.expectEqual(@as(u32, 2), try rt.call(patches, .{}));
+}
+
+fn replace(io: std.Io, from: []const u8, to: std.Io.Dir, name: []const u8) !void {
+    var src = try std.Io.Dir.cwd().openDir(io, from, .{});
+    defer src.close(io);
+    try std.Io.Dir.copyFile(src, name, to, name, io, .{});
 }
