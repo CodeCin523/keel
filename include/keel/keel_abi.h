@@ -107,12 +107,12 @@ typedef uint32_t KeelOutcome;
 #define KEEL_OUTCOME_VALUE_RANGE 10u
 #define KEEL_OUTCOME_STALE 11u
 #define KEEL_OUTCOME_WRONG_THREAD 12u
-#define KEEL_OUTCOME_DENIED 13u       /* the target doesn't allow this operation */
-#define KEEL_OUTCOME_CAPACITY 14u     /* a fixed limit was reached */
-#define KEEL_OUTCOME_CYCLE 15u        /* dependency loop */
-#define KEEL_OUTCOME_INCOMPATIBLE 16u /* a reload would break a reload rule */
-#define KEEL_OUTCOME_BUSY 17u         /* the quiet moment an operation needs could not be reached */
-#define KEEL_OUTCOME_USER_BASE 0x10000u /* server-defined codes start here; named per server */
+#define KEEL_OUTCOME_DENIED 13u
+#define KEEL_OUTCOME_CAPACITY 14u
+#define KEEL_OUTCOME_CYCLE 15u
+#define KEEL_OUTCOME_INCOMPATIBLE 16u
+#define KEEL_OUTCOME_BUSY 17u
+#define KEEL_OUTCOME_USER_BASE 0x10000u
 
 static inline uint8_t keel_outcome_is_ok(KeelOutcome o) { return o == KEEL_OUTCOME_OK; }
 static inline uint8_t keel_outcome_is_user(KeelOutcome o) { return o >= KEEL_OUTCOME_USER_BASE; }
@@ -142,7 +142,7 @@ typedef uint32_t KeelActionFlags;
 
 typedef uint32_t KeelServerFlags;
 #define KEEL_SERVER_FLAG_PINNED 0x1u
-#define KEEL_SERVER_FLAG_NO_LIFECYCLE 0x2u /* has no lifecycle action, alive at registration */
+#define KEEL_SERVER_FLAG_NO_LIFECYCLE 0x2u
 
 typedef uint32_t KeelValueKind;
 #define KEEL_VALUE_KIND_BOOL 0u

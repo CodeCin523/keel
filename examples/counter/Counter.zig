@@ -5,7 +5,7 @@ const Counter = @This();
 
 pub const keel_name = "counter";
 pub const keel_version = keel.Version.init(0, 1, options.variant);
-pub const keel_flags: keel.ServerFlags = .{.pinned = options.variant == 7};
+pub const keel_flags: keel.ServerFlags = .{.pinned = options.variant == 7, .no_lifecycle = options.variant == 5};
 pub const keel_errors = .{error.Full, error.Empty};
 pub const keel_actions = if(options.variant == 4) .{
     .init = keel.lifecycle(init, .{}),

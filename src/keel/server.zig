@@ -114,6 +114,14 @@ fn isString(comptime T: type) bool {
 pub fn Server(comptime S: type) type {
     const D = Decls(S);
     const action_names = @typeInfo(@TypeOf(D.actions)).@"struct".field_names;
+    comptime {
+        var has_lifecycle = false;
+        for (action_names) |name| has_lifecycle = has_lifecycle or @field(D.actions, name).flags.lifecycle;
+        if(has_lifecycle and D.flags.no_lifecycle)
+            @compileError("keel: `" ++ @typeName(S) ++ "` declares `no_lifecycle` but has a lifecycle action");
+        if(!has_lifecycle and !D.flags.no_lifecycle)
+            @compileError("keel: `" ++ @typeName(S) ++ "` has no lifecycle action, declare `pub const keel_flags: keel.ServerFlags = .{.no_lifecycle = true};`");
+    }
 
     return struct {
         const state = field.Describe(S);
@@ -208,6 +216,7 @@ const Watcher = struct {
     pub const keel_name = "watcher";
     pub const keel_version = abi.Version.init(0, 2, 0);
     pub const keel_dependencies = .{Counter, .{"audio", abi.Version.init(0, 1, 0)}};
+    pub const keel_flags: abi.ServerFlags = .{.no_lifecycle = true};
     raw: [4]u8 = @splat(0),
 };
 
