@@ -1,6 +1,7 @@
 const std = @import("std");
 const abi = @import("abi.zig");
 const Runtime = @import("Runtime.zig");
+const server = @import("server.zig");
 
 
 // ################################################################################ //
@@ -8,16 +9,25 @@ const Runtime = @import("Runtime.zig");
 // ################################################################################ //
 
 pub fn Errors(comptime list: anytype) type {
+    checkErrors(list);
     var E = abi.Error;
-    inline for (list) |e| {
-        if(@typeInfo(@TypeOf(e)) != .error_set) @compileError("keel: keel_errors only holds errors");
-        E = E || @TypeOf(e);
-    }
+    inline for (list) |e| E = E || @TypeOf(e);
     return E;
 }
 
-fn errorsOf(comptime S: type) @TypeOf(if(@hasDecl(S, "keel_errors")) S.keel_errors else .{}) {
-    return if(@hasDecl(S, "keel_errors")) S.keel_errors else .{};
+pub fn checkErrors(comptime list: anytype) void {
+    inline for (list, 0..) |e, i| {
+        if(@typeInfo(@TypeOf(e)) != .error_set) @compileError("keel: keel_errors only holds errors");
+        const name = @errorName(e);
+        if(comptime isAbiError(name)) @compileError("keel: error." ++ name ++ " is a builtin keel error, it cannot be in keel_errors");
+        inline for (list, 0..) |other, j| {
+            if(j < i and comptime std.mem.eql(u8, @errorName(other), name)) @compileError("keel: error." ++ name ++ " is listed twice in keel_errors");
+        }
+    }
+}
+
+fn errorsOf(comptime S: type) @TypeOf(server.Decls(S).errors) {
+    return server.Decls(S).errors;
 }
 
 fn isAbiError(comptime name: []const u8) bool {
@@ -77,6 +87,8 @@ pub fn fail(comptime S: type, rt: Runtime, e: anytype) abi.Outcome {
 const testing = std.testing;
 
 const Sample = struct {
+    pub const keel_name = "sample";
+    pub const keel_version = abi.Version.init(0, 1, 0);
     pub const keel_errors = .{error.Full, error.Locked};
     pub const Error = Errors(keel_errors);
 };

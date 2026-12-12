@@ -6,6 +6,6 @@ comptime {
         .name = "forwarder",
         .version = keel.Version.init(0, 1, 0),
         .servers = &.{Forwarder},
-        .dependencies = &.{.{.server = .from("counter"), .want = keel.Version.init(0, 1, 0)}},
+        .dependencies = &.{.{.name = .from("counter"), .want = keel.Version.init(0, 1, 0)}},
     });
 }

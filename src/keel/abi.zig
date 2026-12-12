@@ -398,7 +398,7 @@ pub const ServerPatchFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime) ca
 pub const ActionFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime, arg: ?*const anyopaque, ret: ?*anyopaque) callconv(.c) Outcome;
 
 pub const Dependency = extern struct {
-    server: Name,
+    name: Name,
     want: Version,
 };
 

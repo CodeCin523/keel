@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     const plugins = b.addWriteFiles();
 
     var counter: *std.Build.Module = undefined;
-    for (1..4) |variant| {
+    for (1..8) |variant| {
         const counter_options = b.addOptions();
         counter_options.addOption(u16, "variant", @intCast(variant));
         const types = b.createModule(.{.root_source_file = b.path("examples/counter/Counter.zig"), .imports = &.{
@@ -57,14 +57,11 @@ pub fn build(b: *std.Build) void {
         .{.name = "counter", .module = counter},
     }});
     const math = b.createModule(.{.root_source_file = b.path("examples/math/Math.zig"), .imports = &.{.{.name = "keel", .module = keel}}});
-    for ([_]struct { []const u8, []const u8, *std.Build.Module }{
-        .{"forwarder", "examples/forwarder/package.zig", counter},
-        .{"math", "examples/math/package.zig", counter},
+    for ([_]struct { []const u8, []const u8, []const std.Build.Module.Import }{
+        .{"forwarder", "examples/forwarder/package.zig", &.{.{.name = "keel", .module = keel}, .{.name = "counter", .module = counter}}},
+        .{"math", "examples/math/package.zig", &.{.{.name = "keel", .module = keel}}},
     }) |p| {
-        const lib = plugin(b, target, optimize, p[0], p[1], &.{
-            .{.name = "keel", .module = keel},
-            .{.name = "counter", .module = p[2]},
-        });
+        const lib = plugin(b, target, optimize, p[0], p[1], p[2]);
         _ = plugins.addCopyFile(lib.getEmittedBin(), b.fmt("{s}{s}", .{p[0], dyn}));
     }
     options.addOptionPathDirectory("plugins_dir", plugins.getDirectory());

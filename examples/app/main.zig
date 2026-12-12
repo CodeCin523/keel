@@ -22,5 +22,5 @@ pub fn main() !void {
     std.debug.print("counter: {d}\n", .{total.total});
 
     const double = try rt.direct(try rt.action(try rt.server(Math), .double));
-    std.debug.print("math: {d}\n", .{try rt.call(double, 21)});
+    std.debug.print("math: {d}\n", .{(try rt.call(double, .{.v = 21})).v});
 }

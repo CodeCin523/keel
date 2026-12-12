@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi.zig");
+const decls = @import("decls.zig");
 
 
 // ################################################################################ //
@@ -12,6 +13,8 @@ pub const Desc = struct {
     size: u64,
     count: u64 = 1,
 };
+
+const names = decls.field;
 
 pub fn Field(comptime T: type, comptime desc: Desc) type {
     return struct {
@@ -27,15 +30,21 @@ pub fn Field(comptime T: type, comptime desc: Desc) type {
 pub fn Opaque(comptime T: type) type {
     return Field(T, .{.kind = .@"opaque", .size = @sizeOf(T)});
 }
+pub fn isExplicit(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, names.kind);
+}
+
+pub fn isPlainStruct(comptime T: type) bool {
+    const info = @typeInfo(T);
+    if(info != .@"struct" or info.@"struct".is_tuple or info.@"struct".layout == .@"packed") return false;
+    return T != abi.Name and !abi.isSlice(T) and !isExplicit(T);
+}
+
 pub fn Bytes(comptime n: usize) type {
     return Field([n]u8, .{.kind = .uint, .size = 1, .count = n});
 }
 pub fn Text(comptime n: usize) type {
     return Field([n]u8, .{.kind = .text, .size = 1, .count = n});
-}
-
-pub fn isExplicit(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "keel_field_kind");
 }
 
 
@@ -44,8 +53,7 @@ pub fn isExplicit(comptime T: type) bool {
 // ################################################################################ //
 
 pub fn Describe(comptime T: type) type {
-    if(@typeInfo(T) != .@"struct" or @typeInfo(T).@"struct".is_tuple)
-        @compileError("keel: `" ++ @typeName(T) ++ "` must be a struct to be described");
+    if(!isPlainStruct(T)) @compileError("keel: `" ++ @typeName(T) ++ "` is not a plain struct, put it inside a field of one");
 
     return struct {
         pub const fields: []const abi.Field = collect(T, "", 0);
@@ -69,7 +77,13 @@ fn collect(comptime T: type, comptime prefix: []const u8, comptime base: u64) []
         const path = prefix ++ name;
         const offset = base + @offsetOf(T, name);
 
-        if(isExplicit(F)) {
+        if(@typeInfo(F) == .@"struct" and @typeInfo(F).@"struct".layout == .@"packed" and !isExplicit(F)) {
+            @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++ "` is a packed struct, keel cannot track its bit layout, " ++
+                "wrap it in keel.field.Opaque(" ++ @typeName(F) ++ ")");
+        } else if(@typeInfo(F) == .@"enum" and @typeInfo(F).@"enum".mode == .exhaustive) {
+            @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++ "` is an exhaustive enum, keel can write any value into it, " ++
+                "make it non-exhaustive with `_` or wrap it in keel.field.Opaque(" ++ @typeName(F) ++ ")");
+        } else if(isExplicit(F)) {
             out = out ++ [_]abi.Field{explicit(F, path, offset + @offsetOf(F, "value"))};
         } else if(map(F)) |m| {
             out = out ++ [_]abi.Field{.{.name = .from(path), .offset = offset, .size = m.size, .count = m.count, .kind = m.kind, .shape = m.shape}};
@@ -90,14 +104,20 @@ fn collect(comptime T: type, comptime prefix: []const u8, comptime base: u64) []
 }
 
 fn explicit(comptime F: type, comptime path: []const u8, comptime offset: u64) abi.Field {
+    decls.checkUnknown(F, &names.all);
+    decls.checkRequired(F, &names.all, "an explicit field");
+    if(!@hasField(F, "value")) @compileError("keel: `" ++ @typeName(F) ++ "` is an explicit field, it needs a `value` field");
+    if(@TypeOf(@field(F, names.kind)) != abi.FieldKind) @compileError("keel: `" ++ @typeName(F) ++ "." ++ names.kind ++ "` must be a keel.abi.FieldKind");
+    if(@TypeOf(@field(F, names.shape)) != abi.FieldShape) @compileError("keel: `" ++ @typeName(F) ++ "." ++ names.shape ++ "` must be a keel.abi.FieldShape");
+
     const V = @FieldType(F, "value");
     const f: abi.Field = .{
         .name = .from(path),
         .offset = offset,
-        .size = F.keel_field_size,
-        .count = F.keel_field_count,
-        .kind = F.keel_field_kind,
-        .shape = F.keel_field_shape,
+        .size = @field(F, names.size),
+        .count = @field(F, names.count),
+        .kind = @field(F, names.kind),
+        .shape = @field(F, names.shape),
     };
     const footprint = switch(f.shape) {
         .@"inline" => f.size * f.count,
@@ -154,7 +174,6 @@ fn map(comptime F: type) ?Mapping {
             else => null,
         },
         .array => |a| array(a),
-        .@"struct" => |s| if(s.layout == .@"packed") map(s.backing_integer.?) else null,
         else => null,
     };
 }
@@ -193,7 +212,7 @@ fn element(comptime E: type) Mapping {
 const testing = std.testing;
 
 const Vec = struct { x: f32 = 0, y: f32 = 0 };
-const Mode = enum(u8) { a, b };
+const Mode = enum(u8) { a, b, _ };
 const anchor: u32 = 0;
 const Flags = packed struct(u16) { on: bool = false, _pad: u15 = 0 };
 
@@ -207,7 +226,7 @@ const Sample = struct {
     grid: [2][3]i32 = @splat(@splat(0)),
     pos: Vec = .{},
     mode: Mode = .a,
-    flags: Flags = .{},
+    flags: Opaque(Flags) = .{.value = .{}},
     target: ?*u32 = null,
     view: abi.Name = .empty,
     items: abi.ConstSlice(u64) = .empty,

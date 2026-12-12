@@ -235,7 +235,7 @@ typedef void (*KeelServerPatchFn)(void *state, const KeelRuntime *rt);
 typedef KeelOutcome (*KeelActionFn)(void *state, const KeelRuntime *rt, const void *arg, void *ret);
 
 typedef struct {
-    KeelName server;
+    KeelName name; /* a server name, or a package name for package dependencies */
     KeelVersion want;
 } KeelDependency;
 

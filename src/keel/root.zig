@@ -7,6 +7,8 @@ pub const isSlice = abi.isSlice;
 pub const ServerId = abi.ServerId;
 pub const ActionId = abi.ActionId;
 pub const Outcome = abi.Outcome;
+pub const ServerFlags = abi.ServerFlags;
+pub const ActionFlags = abi.ActionFlags;
 
 pub const Runtime = @import("Runtime.zig");
 
@@ -30,6 +32,7 @@ pub const exportPackage = package.exportPackage;
 
 test {
     _ = @import("abi.zig");
+    _ = @import("decls.zig");
     _ = @import("field.zig");
     _ = @import("action.zig");
     _ = @import("errors.zig");

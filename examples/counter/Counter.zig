@@ -5,9 +5,16 @@ const Counter = @This();
 
 pub const keel_name = "counter";
 pub const keel_version = keel.Version.init(0, 1, options.variant);
+pub const keel_flags: keel.ServerFlags = .{.pinned = options.variant == 7};
 pub const keel_errors = .{error.Full, error.Empty};
-pub const keel_actions = .{
+pub const keel_actions = if(options.variant == 4) .{
     .init = keel.lifecycle(init, .{}),
+    .add = keel.action(add, .{}),
+    .peek = keel.action(peek, .{}),
+    .count = keel.action(count, .{}),
+    .patches = keel.action(patches, .{}),
+} else .{
+    .init = if(options.variant == 5) keel.action(init, .{}) else keel.lifecycle(init, .{}),
     .add = keel.action(add, .{}),
     .take = keel.action(take, .{}),
     .peek = keel.action(peek, .{}),
@@ -17,7 +24,7 @@ pub const keel_actions = .{
 pub const keel_patch = patch;
 
 total: i64 = 0,
-label: [8:0]u8 = @splat(0),
+label: if(options.variant == 6) u64 else [8:0]u8 = if(options.variant == 6) 0 else @splat(0),
 patched: u32 = 0,
 history: if(options.variant >= 3) u32 else void = if(options.variant >= 3) 0 else {},
 
@@ -46,12 +53,16 @@ fn peek(c: *const Counter) Total {
     return .{.total = c.total};
 }
 
-fn count(c: *const Counter) u64 {
-    return @intCast(c.total);
+pub const Count = struct { count: u64 = 0 };
+
+fn count(c: *const Counter) Count {
+    return .{.count = @intCast(c.total)};
 }
 
-fn patches(c: *const Counter) u32 {
-    return c.patched;
+pub const Patches = struct { patches: u32 = 0 };
+
+fn patches(c: *const Counter) Patches {
+    return .{.patches = c.patched};
 }
 
 fn patch(c: *Counter, rt: keel.Runtime) void {

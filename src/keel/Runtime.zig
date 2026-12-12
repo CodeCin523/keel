@@ -2,7 +2,7 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const field = @import("field.zig");
 const errors = @import("errors.zig");
-const actions = @import("action.zig");
+const servers = @import("server.zig");
 
 const Rt = @This();
 
@@ -40,7 +40,7 @@ pub fn Direct(comptime A: type) type {
 
 pub fn server(rt: Rt, comptime S: type) abi.Error!Sid(S) {
     var sid: abi.ServerId = .invalid;
-    try rt.raw.find_server(rt.raw, .from(S.keel_name), &sid).check();
+    try rt.raw.find_server(rt.raw, .from(servers.Decls(S).name), &sid).check();
     return .{.id = sid};
 }
 
@@ -97,33 +97,31 @@ pub fn lifecycle(rt: Rt, aid: anytype, args: ArgOf(@TypeOf(aid).Action)) CallErr
 
 fn invoke(rt: Rt, aid: anytype, args: ArgOf(@TypeOf(aid).Action), f: abi.CallPtrFn) CallError(@TypeOf(aid).Action)!RetOf(@TypeOf(aid).Action) {
     const A = @TypeOf(aid).Action;
-    var wire: if(A.RetWire) |W| W else void = undefined;
-    const arg_wire = if(A.Arg) |T| actions.toWire(T, args) else {};
-    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &arg_wire else null;
-    const ret_ptr: ?*anyopaque = if(A.RetWire != null) &wire else null;
+    var ret: RetOf(A) = undefined;
+    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &args else null;
+    const ret_ptr: ?*anyopaque = if(A.Ret != null) &ret else null;
     try errors.outcomeError(A.Server, CallError(A), f(rt.raw, aid.id, argHash(A), arg_ptr, retHash(A), ret_ptr));
-    return if(A.Ret) |T| actions.fromWire(T, wire) else {};
+    return ret;
 }
 
 fn invokeDirect(rt: Rt, d: anytype, args: ArgOf(@TypeOf(d).Action)) CallError(@TypeOf(d).Action)!RetOf(@TypeOf(d).Action) {
     const A = @TypeOf(d).Action;
-    var wire: if(A.RetWire) |W| W else void = undefined;
-    const arg_wire = if(A.Arg) |T| actions.toWire(T, args) else {};
-    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &arg_wire else null;
-    const ret_ptr: ?*anyopaque = if(A.RetWire != null) &wire else null;
+    var ret: RetOf(A) = undefined;
+    const arg_ptr: ?*const anyopaque = if(A.Arg != null) &args else null;
+    const ret_ptr: ?*anyopaque = if(A.Ret != null) &ret else null;
     try errors.outcomeError(A.Server, CallError(A), d.func(d.state, rt.raw, arg_ptr, ret_ptr));
-    return if(A.Ret) |T| actions.fromWire(T, wire) else {};
+    return ret;
 }
 
 fn isPinned(comptime S: type) bool {
-    return @hasDecl(S, "keel_flags") and S.keel_flags.pinned;
+    return servers.Decls(S).pinned;
 }
 
 fn ActionOf(comptime S: type, comptime name: anytype) type {
     const tag = @tagName(name);
-    if(!@hasDecl(S, "keel_actions") or !@hasField(@TypeOf(S.keel_actions), tag))
-        @compileError("keel: `" ++ @typeName(S) ++ "` has no action `" ++ tag ++ "`");
-    return @field(S.keel_actions, tag);
+    const table = servers.Decls(S).actions;
+    if(!@hasField(@TypeOf(table), tag)) @compileError("keel: `" ++ @typeName(S) ++ "` has no action `" ++ tag ++ "`");
+    return @field(table, tag);
 }
 
 fn ArgOf(comptime A: type) type {
@@ -137,10 +135,10 @@ fn CallError(comptime A: type) type {
 }
 
 fn argHash(comptime A: type) abi.StructHash {
-    return if(A.ArgWire) |T| field.Describe(T).hash else .none;
+    return if(A.Arg) |T| field.Describe(T).hash else .none;
 }
 fn retHash(comptime A: type) abi.StructHash {
-    return if(A.RetWire) |T| field.Describe(T).hash else .none;
+    return if(A.Ret) |T| field.Describe(T).hash else .none;
 }
 
 fn zero(comptime S: type) type {

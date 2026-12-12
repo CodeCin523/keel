@@ -2,23 +2,118 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const field = @import("field.zig");
 const actions_ = @import("action.zig");
+const errors_ = @import("errors.zig");
+const decls = @import("decls.zig");
 const Runtime = @import("Runtime.zig");
+
+
+// ################################################################################ //
+// # DECLARATIONS                                                                 # //
+// ################################################################################ //
+
+const names = decls.server;
+
+pub fn isServer(comptime S: type) bool {
+    return @typeInfo(S) == .@"struct" and @hasDecl(S, names.name) and @hasDecl(S, names.version);
+}
+
+pub fn Decls(comptime S: type) type {
+    if(@typeInfo(S) != .@"struct") @compileError("keel: a server must be a struct, found `" ++ @typeName(S) ++ "`");
+    decls.checkUnknown(S, &names.all);
+    decls.checkRequired(S, &.{names.name, names.version}, "a server");
+    if(!isString(@TypeOf(@field(S, names.name)))) @compileError("keel: `" ++ @typeName(S) ++ "." ++ names.name ++ "` must be a string");
+    if(@TypeOf(@field(S, names.version)) != abi.Version) @compileError("keel: `" ++ @typeName(S) ++ "." ++ names.version ++ "` must be a keel.Version");
+    if(@hasDecl(S, names.errors)) errors_.checkErrors(@field(S, names.errors));
+
+    return struct {
+        pub const name: []const u8 = @field(S, names.name);
+        pub const version: abi.Version = @field(S, names.version);
+        pub const flags: abi.ServerFlags = if(@hasDecl(S, names.flags)) flagsOf(S) else .{};
+        pub const pinned = flags.pinned;
+        pub const actions = if(@hasDecl(S, names.actions)) actionsOf(S) else .{};
+        pub const errors = if(@hasDecl(S, names.errors)) @field(S, names.errors) else .{};
+        pub const dependencies = if(@hasDecl(S, names.dependencies)) dependenciesOf(S) else .{};
+        pub const deinit = if(@hasDecl(S, names.deinit)) hook(S, @field(S, names.deinit), names.deinit) else null;
+        pub const patch = if(@hasDecl(S, names.patch)) hook(S, @field(S, names.patch), names.patch) else null;
+    };
+}
+
+fn flagsOf(comptime S: type) abi.ServerFlags {
+    const value = @field(S, names.flags);
+    const F = @TypeOf(value);
+    if(F == abi.ServerFlags) return value;
+    if(@typeInfo(F) != .@"struct") @compileError("keel: `" ++ @typeName(S) ++ "." ++ names.flags ++ "` must be a keel.ServerFlags");
+    for (@typeInfo(F).@"struct".field_names) |n| {
+        if(std.mem.eql(u8, n, "_reserved") or !@hasField(abi.ServerFlags, n))
+            @compileError("keel: `" ++ @typeName(S) ++ "." ++ names.flags ++ "` has unknown flag `" ++ n ++ "`");
+    }
+    return value;
+}
+
+fn actionsOf(comptime S: type) @TypeOf(@field(S, names.actions)) {
+    const value = @field(S, names.actions);
+    const info = @typeInfo(@TypeOf(value));
+    if(info != .@"struct" or info.@"struct".is_tuple)
+        @compileError("keel: `" ++ @typeName(S) ++ "." ++ names.actions ++ "` must be `.{ .name = keel.action(f, .{}), ... }`");
+    for (info.@"struct".field_names) |name| {
+        const A = @field(value, name);
+        if(@TypeOf(A) != type or !actions_.isAction(A))
+            @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` must be built with keel.action or keel.lifecycle");
+        if(A.Server != S)
+            @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` takes `" ++ @typeName(A.Server) ++ "` as self");
+    }
+    return value;
+}
+
+fn dependenciesOf(comptime S: type) @TypeOf(@field(S, names.dependencies)) {
+    const value = @field(S, names.dependencies);
+    const info = @typeInfo(@TypeOf(value));
+    if(info != .@"struct" or !info.@"struct".is_tuple)
+        @compileError("keel: `" ++ @typeName(S) ++ "." ++ names.dependencies ++ "` must be a tuple of servers or `.{\"name\", keel.Version}`");
+    inline for (value) |d| {
+        if(@TypeOf(d) == type) {
+            _ = Decls(d);
+        } else {
+            const di = @typeInfo(@TypeOf(d));
+            if(di != .@"struct" or !di.@"struct".is_tuple or di.@"struct".field_names.len != 2 or !isString(@TypeOf(d[0])) or @TypeOf(d[1]) != abi.Version)
+                @compileError("keel: a dependency of `" ++ @typeName(S) ++ "` must be a server or `.{\"name\", keel.Version}`");
+        }
+    }
+    return value;
+}
+
+fn dependency(comptime d: anytype) abi.Dependency {
+    if(@TypeOf(d) == type) return .{.name = .from(Decls(d).name), .want = Decls(d).version};
+    return .{.name = .from(d[0]), .want = d[1]};
+}
+
+fn hook(comptime S: type, comptime f: anytype, comptime name: []const u8) @TypeOf(f) {
+    const bad = "keel: `" ++ @typeName(S) ++ "." ++ name ++ "` must be `fn(*" ++ @typeName(S) ++ ") void` or `fn(*" ++ @typeName(S) ++ ", keel.Runtime) void`";
+    const F = @TypeOf(f);
+    if(@typeInfo(F) != .@"fn") @compileError(bad);
+    const info = @typeInfo(F).@"fn";
+    if(info.return_type != void or info.param_types.len == 0 or info.param_types.len > 2) @compileError(bad);
+    if(info.param_types[0] != *S) @compileError(bad);
+    if(info.param_types.len == 2 and info.param_types[1] != Runtime) @compileError(bad);
+    return f;
+}
+
+fn isString(comptime T: type) bool {
+    const info = @typeInfo(T);
+    if(info != .pointer) return false;
+    const p = info.pointer;
+    if(p.size == .slice) return p.child == u8;
+    return p.size == .one and @typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8;
+}
 
 
 // ################################################################################ //
 // # SERVERS                                                                      # //
 // ################################################################################ //
 
-pub fn isServer(comptime S: type) bool {
-    return @typeInfo(S) == .@"struct" and @hasDecl(S, "keel_name") and @hasDecl(S, "keel_version");
-}
-
 pub fn Server(comptime S: type) type {
-    if(!isServer(S)) @compileError("keel: `" ++ @typeName(S) ++ "` is not a server, it needs `keel_name` and `keel_version`");
-
-    const action_decls = if(@hasDecl(S, "keel_actions")) S.keel_actions else .{};
-    const action_names = @typeInfo(@TypeOf(action_decls)).@"struct".field_names;
-    const dep_decls = if(@hasDecl(S, "keel_dependencies")) S.keel_dependencies else .{};
+    const D = Decls(S);
+    const action_names = @typeInfo(@TypeOf(D.actions)).@"struct".field_names;
 
     return struct {
         const state = field.Describe(S);
@@ -26,61 +121,49 @@ pub fn Server(comptime S: type) type {
         const actions: [action_names.len]abi.ActionManifest = blk: {
             var out: [action_names.len]abi.ActionManifest = undefined;
             for (action_names, 0..) |name, i| {
-                const A = @field(action_decls, name);
-                if(@TypeOf(A) != type or !actions_.isAction(A))
-                    @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` must be built with keel.action or keel.lifecycle");
-                if(A.Server != S)
-                    @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` takes `" ++ @typeName(A.Server) ++ "` as self");
+                const A = @field(D.actions, name);
                 out[i] = .{
                     .name = .from(name),
                     .flags = A.flags,
-                    .arg = if(A.ArgWire) |T| &field.Describe(T).desc else null,
-                    .arg_default = if(A.Arg) |T| (if(actions_.Wire(T) == T) &field.Describe(T).default else null) else null,
-                    .ret = if(A.RetWire) |T| &field.Describe(T).desc else null,
+                    .arg = if(A.Arg) |T| &field.Describe(T).desc else null,
+                    .arg_default = if(A.Arg) |T| &field.Describe(T).default else null,
+                    .ret = if(A.Ret) |T| &field.Describe(T).desc else null,
                     .func = A.shim,
                 };
             }
             break :blk out;
         };
 
-        const dependencies: [dep_decls.len]abi.Dependency = blk: {
-            var out: [dep_decls.len]abi.Dependency = undefined;
-            for (dep_decls, 0..) |d, i| out[i] = dependency(d);
+        const dependencies: [D.dependencies.len]abi.Dependency = blk: {
+            var out: [D.dependencies.len]abi.Dependency = undefined;
+            for (D.dependencies, 0..) |d, i| out[i] = dependency(d);
             break :blk out;
         };
 
-        fn deinitShim(raw_state: ?*anyopaque, raw: ?*const abi.Runtime) callconv(.c) void {
-            S.keel_deinit(self(raw_state), .{.raw = raw.?});
-        }
-        fn patchShim(raw_state: ?*anyopaque, raw: ?*const abi.Runtime) callconv(.c) void {
-            S.keel_patch(self(raw_state), .{.raw = raw.?});
-        }
-
-        var empty: S = .{};
-        fn self(raw_state: ?*anyopaque) *S {
-            return if(@sizeOf(S) == 0) &empty else @ptrCast(@alignCast(raw_state.?));
-        }
-
         pub const manifest: abi.ServerManifest = .{
-            .name = .from(S.keel_name),
-            .version = S.keel_version,
-            .flags = if(@hasDecl(S, "keel_flags")) S.keel_flags else .{},
+            .name = .from(D.name),
+            .version = D.version,
+            .flags = D.flags,
             .state = &state.desc,
             .state_default = &state.default,
-            .deinit = if(@hasDecl(S, "keel_deinit")) deinitShim else null,
-            .patch = if(@hasDecl(S, "keel_patch")) patchShim else null,
+            .deinit = if(@TypeOf(D.deinit) == @TypeOf(null)) null else &Hook(S, D.deinit).shim,
+            .patch = if(@TypeOf(D.patch) == @TypeOf(null)) null else &Hook(S, D.patch).shim,
             .actions = .from(&actions),
             .dependencies = .from(&dependencies),
         };
     };
 }
 
-fn dependency(comptime d: anytype) abi.Dependency {
-    if(@TypeOf(d) == type) {
-        if(!isServer(d)) @compileError("keel: dependency `" ++ @typeName(d) ++ "` is not a server");
-        return .{.server = .from(d.keel_name), .want = d.keel_version};
-    }
-    return .{.server = .from(d[0]), .want = d[1]};
+
+fn Hook(comptime S: type, comptime f: anytype) type {
+    return struct {
+        var empty: S = .{};
+
+        pub fn shim(state: ?*anyopaque, raw: ?*const abi.Runtime) callconv(.c) void {
+            const self: *S = if(@sizeOf(S) == 0) &empty else @ptrCast(@alignCast(state.?));
+            if(comptime @typeInfo(@TypeOf(f)).@"fn".param_types.len == 2) @call(.always_inline, f, .{self, Runtime{.raw = raw.?}}) else @call(.always_inline, f, .{self});
+        }
+    };
 }
 
 
@@ -89,7 +172,7 @@ fn dependency(comptime d: anytype) abi.Dependency {
 // ################################################################################ //
 
 const testing = std.testing;
-const errors = @import("errors.zig");
+const errors = errors_;
 
 const Counter = struct {
     pub const keel_name = "counter";
@@ -140,7 +223,7 @@ test "manifest" {
     try testing.expect(acts[2].flags.readonly);
 
     const deps = Server(Watcher).manifest.dependencies.items();
-    try testing.expectEqualStrings("counter", deps[0].server.slice());
+    try testing.expectEqualStrings("counter", deps[0].name.slice());
     try testing.expectEqual(Counter.keel_version, deps[0].want);
-    try testing.expectEqualStrings("audio", deps[1].server.slice());
+    try testing.expectEqualStrings("audio", deps[1].name.slice());
 }

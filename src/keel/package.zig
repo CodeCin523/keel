@@ -1,5 +1,6 @@
 const abi = @import("abi.zig");
 const server = @import("server.zig");
+const decls = @import("decls.zig");
 
 
 // ################################################################################ //
@@ -35,6 +36,6 @@ pub fn Package(comptime options: PackageOptions) type {
 
 pub fn exportPackage(comptime options: PackageOptions) void {
     const P = Package(options);
-    @export(&P.manifest, .{.name = abi.export_symbol_package});
-    @export(&P.build, .{.name = abi.export_symbol_build});
+    @export(&P.manifest, .{.name = decls.symbol.package});
+    @export(&P.build, .{.name = decls.symbol.build});
 }

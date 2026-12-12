@@ -86,6 +86,7 @@ state: State,
 builder: abi.Builder,
 libraries: std.ArrayList(std.DynLib),
 records: std.ArrayList(Library),
+patch_dirs: std.ArrayList([]const u8),
 retired: std.ArrayList(Retired),
 current_package: u16,
 staging: ?*std.ArrayList(abi.ServerManifest),
@@ -126,6 +127,7 @@ pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !
         .builder = builder_template,
         .libraries = .empty,
         .records = .empty,
+        .patch_dirs = .empty,
         .retired = .empty,
         .current_package = 0,
         .staging = null,
@@ -187,8 +189,8 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
             if(q.manifest.name.eql(m.name)) return error.Duplicate;
         }
         for (m.dependencies.items()) |dep| {
-            if(!dep.server.isValid()) return error.InvalidArg;
-            const q = findPackage(list, dep.server) orelse return error.NotFound;
+            if(!dep.name.isValid()) return error.InvalidArg;
+            const q = findPackage(list, dep.name) orelse return error.NotFound;
             if(!q.manifest.version.satisfies(dep.want)) return error.Version;
         }
     }
@@ -201,7 +203,7 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
         for (list, 0..) |*p, i| {
             if(p.done) continue;
             const ready = for (p.manifest.dependencies.items()) |dep| {
-                if(!findPackage(list, dep.server).?.done) break false;
+                if(!findPackage(list, dep.name).?.done) break false;
             } else true;
             if(!ready) continue;
             p.done = true;
@@ -284,7 +286,7 @@ fn loadNew(host: *Host, dir_path: []const u8, file: []const u8, hash: u64) !void
     }
     for (manifest.dependencies.items()) |dep| {
         const r = for (host.records.items) |r| {
-            if(r.package.eql(dep.server)) break r;
+            if(r.package.eql(dep.name)) break r;
         } else return error.NotFound;
         if(!r.version.satisfies(dep.want)) return error.Version;
     }
@@ -303,6 +305,9 @@ fn loadNew(host: *Host, dir_path: []const u8, file: []const u8, hash: u64) !void
 fn reload(host: *Host, dir: std.Io.Dir, dir_path: []const u8, ri: u16, hash: u64) !void {
     const rec = &host.records.items[ri];
     try dir.createDirPath(host.io, ".keel");
+    for (host.patch_dirs.items) |known| {
+        if(std.mem.eql(u8, known, dir_path)) break;
+    } else try host.patch_dirs.append(host.gpa, try host.arena.allocator().dupe(u8, dir_path));
     const copy_name = try std.fmt.allocPrint(host.gpa, ".keel/{s}.{d}", .{rec.file, rec.images + 1});
     defer host.gpa.free(copy_name);
     try std.Io.Dir.copyFile(dir, rec.file, dir, copy_name, host.io, .{});
@@ -457,14 +462,14 @@ fn checkDependents(host: *Host, m: *const abi.ServerManifest) abi.Error!void {
     for (host.server_cold.items) |*c| {
         if(!c.alive.load(.acquire)) continue;
         for (c.manifest.dependencies.items()) |dep| {
-            if(dep.server.eql(m.name) and !m.version.satisfies(dep.want)) return error.Version;
+            if(dep.name.eql(m.name) and !m.version.satisfies(dep.want)) return error.Version;
         }
     }
 }
 
 fn checkDependencies(host: *Host, m: *const abi.ServerManifest) abi.Error!void {
     for (m.dependencies.items()) |dep| {
-        const sid = host.server_ids.get(dep.server.slice()) orelse return error.NotFound;
+        const sid = host.server_ids.get(dep.name.slice()) orelse return error.NotFound;
         const d = &host.server_cold.items[@intFromEnum(sid)];
         if(!d.manifest.version.satisfies(dep.want)) return error.Version;
         if(!d.alive.load(.acquire)) return error.NotAlive;
@@ -514,6 +519,12 @@ pub fn deinit(host: *Host) void {
 
     for (host.libraries.items) |*lib| lib.close();
     host.libraries.deinit(host.gpa);
+    for (host.patch_dirs.items) |path| {
+        var dir = std.Io.Dir.cwd().openDir(host.io, path, .{}) catch continue;
+        defer dir.close(host.io);
+        dir.deleteTree(host.io, ".keel") catch {};
+    }
+    host.patch_dirs.deinit(host.gpa);
     host.arena.deinit();
     host.* = undefined;
 }
@@ -911,17 +922,17 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
     if(safety and acold.manifest.flags.main_thread and ctx != host.main) return ctx.fail(.wrong_thread);
 
     for (scold.manifest.dependencies.items()) |dep| {
-        const sid = host.server_ids.get(dep.server.slice()) orelse {
-            ctx.setError(dep.server.slice());
+        const sid = host.server_ids.get(dep.name.slice()) orelse {
+            ctx.setError(dep.name.slice());
             return .not_found;
         };
         const dcold = &host.server_cold.items[@intFromEnum(sid)];
         if(!dcold.manifest.version.satisfies(dep.want)) {
-            ctx.setError(dep.server.slice());
+            ctx.setError(dep.name.slice());
             return .version;
         }
         if(!dcold.alive.load(.acquire)) {
-            ctx.setError(dep.server.slice());
+            ctx.setError(dep.name.slice());
             return .not_alive;
         }
     }
@@ -1083,7 +1094,7 @@ fn registerServer(b: ?*const abi.Builder, manifest: ?*const abi.ServerManifest) 
     if(m.flags.hasUnknown()) return .unsupported;
     if(m.state) |t| ir.validate(t) catch |e| return .fromError(e);
     for (m.dependencies.items()) |dep| {
-        if(!dep.server.isValid() or dep.server.len == 0) return .invalid_arg;
+        if(!dep.name.isValid() or dep.name.len == 0) return .invalid_arg;
     }
 
     const actions = m.actions.items();
@@ -1121,7 +1132,7 @@ fn copyServer(a: std.mem.Allocator, m: *const abi.ServerManifest) std.mem.Alloca
     out.state_default = try copyDefault(a, m.state, m.state_default);
 
     const deps = try a.dupe(abi.Dependency, m.dependencies.items());
-    for (deps) |*d| d.server = try copyName(a, d.server);
+    for (deps) |*d| d.name = try copyName(a, d.name);
     out.dependencies = .from(deps);
 
     const actions = try a.dupe(abi.ActionManifest, m.actions.items());
