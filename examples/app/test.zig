@@ -162,7 +162,7 @@ test "direct calls on pinned servers" {
 
     if(std.debug.runtime_safety) {
         const counter = try rt.server(Counter);
-        try testing.expectError(error.Unsupported, rt.direct(try rt.action(counter, .add)));
+        try testing.expectError(error.Denied, rt.direct(try rt.action(counter, .add)));
     }
 }
 
@@ -255,10 +255,10 @@ test "refused reloads keep the old image" {
     try testing.expectEqual(@as(i64, 15), (try rt.call(add, .{.amount = 5})).total);
 
     const refused = .{
-        .{options.counter_v4_dir, error.NotFound},
-        .{options.counter_v5_dir, error.TypeMismatch},
-        .{options.counter_v6_dir, error.TypeMismatch},
-        .{options.counter_v7_dir, error.Unsupported},
+        .{options.counter_v4_dir, error.Incompatible},
+        .{options.counter_v5_dir, error.Incompatible},
+        .{options.counter_v6_dir, error.Incompatible},
+        .{options.counter_v7_dir, error.Incompatible},
     };
     inline for (refused) |r| {
         try replace(io, r[0], tmp.dir, "counter" ++ lib);

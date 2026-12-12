@@ -14,7 +14,7 @@ pub const Version = packed struct(u32) {
     minor: u10,
     major: u10,
 
-    pub const abi: Version = .init(0,3,1);
+    pub const abi: Version = .init(0,4,0);
 
     pub fn init(major: u10, minor: u10, patch: u12) Version {
         return .{.major = major, .minor = minor, .patch = patch};
@@ -188,6 +188,11 @@ pub const Outcome = enum(u32) {
     value_range = 10,
     stale = 11,
     wrong_thread = 12,
+    denied = 13,
+    capacity = 14,
+    cycle = 15,
+    incompatible = 16,
+    busy = 17,
     _,
 
     pub const user_base: u32 = 0x10000;
@@ -214,6 +219,11 @@ pub const Outcome = enum(u32) {
             error.ValueRange => .value_range,
             error.Stale => .stale,
             error.WrongThread => .wrong_thread,
+            error.Denied => .denied,
+            error.Capacity => .capacity,
+            error.Cycle => .cycle,
+            error.Incompatible => .incompatible,
+            error.Busy => .busy,
             error.User => @enumFromInt(user_base),
         };
     }
@@ -233,6 +243,11 @@ pub const Outcome = enum(u32) {
             .value_range => error.ValueRange,
             .stale => error.Stale,
             .wrong_thread => error.WrongThread,
+            .denied => error.Denied,
+            .capacity => error.Capacity,
+            .cycle => error.Cycle,
+            .incompatible => error.Incompatible,
+            .busy => error.Busy,
             _ => if(o.isUser()) error.User else error.Unsupported,
         };
     }
@@ -251,6 +266,11 @@ pub const Error = error{
     ValueRange,
     Stale,
     WrongThread,
+    Denied,
+    Capacity,
+    Cycle,
+    Incompatible,
+    Busy,
     User,
 };
 
@@ -288,8 +308,9 @@ pub const ActionFlags = packed struct(u32) {
 };
 pub const ServerFlags = packed struct(u32) {
     pinned: bool = false,
+    no_lifecycle: bool = false,
     /// Bits the ABI does not define. Must be zero; kept so they can be detected.
-    _reserved: u31 = 0,
+    _reserved: u30 = 0,
 
     pub fn hasUnknown(f: ServerFlags) bool {
         return f._reserved != 0;
@@ -302,6 +323,8 @@ pub const ValueKind = enum(u32) {
     u64 = 2,
     f64 = 3,
     str = 4,
+    slice = 5,
+    ptr = 6,
     _,
 };
 
@@ -453,7 +476,9 @@ pub const Scalar = extern struct {
         i: i64,
         u: u64,
         f: f64,
-        s: Name,
+        str: Name,
+        slc: Slice(anyopaque),
+        ptr: ?*anyopaque,
     },
 
     pub fn fromBool(x: bool) Scalar {
@@ -468,8 +493,14 @@ pub const Scalar = extern struct {
     pub fn fromF64(x: f64) Scalar {
         return .{ .kind = .f64, .v = .{ .f = x } };
     }
+    pub fn fromSlice(x: Slice(anyopaque)) Scalar {
+        return .{ .kind = .slice, .v = .{ .slc = x } };
+    }
+    pub fn fromPtr(x: ?*anyopaque) Scalar {
+        return .{ .kind = .ptr, .v = .{ .ptr = x } };
+    }
     pub fn fromStr(x: Name) Scalar {
-        return .{ .kind = .str, .v = .{ .s = x } };
+        return .{ .kind = .str, .v = .{ .str = x } };
     }
 };
 
@@ -598,13 +629,13 @@ test "name" {
 test "outcome" {
     try std.testing.expectEqual({}, Outcome.ok.check());
     var code: u32 = 1;
-    while(code <= @intFromEnum(Outcome.wrong_thread)) : (code += 1) {
+    while(code <= @intFromEnum(Outcome.busy)) : (code += 1) {
         const o: Outcome = @enumFromInt(code);
         try std.testing.expectEqual(o, Outcome.fromError(if(o.check()) |_| unreachable else |e| e));
     }
     try std.testing.expectError(error.User, @as(Outcome, @enumFromInt(Outcome.user_base + 7)).check());
     try std.testing.expect(Outcome.fromError(error.User).isUser());
-    try std.testing.expectError(error.Unsupported, @as(Outcome, @enumFromInt(@intFromEnum(Outcome.wrong_thread) + 1)).check());
+    try std.testing.expectError(error.Unsupported, @as(Outcome, @enumFromInt(@intFromEnum(Outcome.busy) + 1)).check());
 }
 
 test "slice" {

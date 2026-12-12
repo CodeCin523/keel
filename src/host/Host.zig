@@ -210,7 +210,7 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
             order[n] = i;
             n += 1;
         }
-        if(n == before) return error.BadState;
+        if(n == before) return error.Cycle;
     }
 
     try host.libraries.ensureUnusedCapacity(host.gpa, list.len);
@@ -320,7 +320,7 @@ fn reload(host: *Host, dir: std.Io.Dir, dir_path: []const u8, ri: u16, hash: u64
     const manifest = lib.lookup(*const abi.PluginManifest, abi.export_symbol_plugin) orelse return error.MissingSymbol;
     const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
     if(!abi.Version.abi.satisfies(manifest.abi)) return error.Version;
-    if(!manifest.name.eql(rec.plugin)) return error.InvalidArg;
+    if(!manifest.name.eql(rec.plugin)) return error.Incompatible;
 
     var staged: std.ArrayList(abi.ServerManifest) = .empty;
     defer staged.deinit(host.gpa);
@@ -356,7 +356,7 @@ fn applyReload(host: *Host, ri: u16, staged: []const abi.ServerManifest) !void {
             if(m.name.eql(cold.manifest.name)) break;
         } else {
             host.main.setError(cold.manifest.name.slice());
-            return error.NotFound;
+            return error.Incompatible;
         }
     }
 
@@ -379,7 +379,7 @@ fn applyReload(host: *Host, ri: u16, staged: []const abi.ServerManifest) !void {
         const i = @intFromEnum(sid);
         const cold = &host.server_cold.items[i];
         if(cold.plugin != ri) return error.Duplicate;
-        if(cold.manifest.flags.pinned or m.flags.pinned) return error.Unsupported;
+        if(cold.manifest.flags.pinned or m.flags.pinned) return error.Incompatible;
         const added = try checkActions(cold, m);
         try host.checkDependents(m);
         if(cold.alive.load(.acquire)) try host.checkDependencies(m);
@@ -395,8 +395,8 @@ fn applyReload(host: *Host, ri: u16, staged: []const abi.ServerManifest) !void {
         }
     }
 
-    if(host.server_count + new_servers > host.servers.len) return error.OutOfMemory;
-    if(host.action_count + new_actions > host.actions.len) return error.OutOfMemory;
+    if(host.server_count + new_servers > host.servers.len) return error.Capacity;
+    if(host.action_count + new_actions > host.actions.len) return error.Capacity;
     try host.server_cold.ensureUnusedCapacity(host.gpa, new_servers);
     try host.server_ids.ensureUnusedCapacity(host.gpa, new_servers);
     try host.action_cold.ensureUnusedCapacity(host.gpa, new_actions);
@@ -448,8 +448,8 @@ fn checkActions(cold: *const ServerCold, m: *const abi.ServerManifest) abi.Error
     for (cold.manifest.actions.items()) |*old| {
         const new = for (actions) |*a| {
             if(a.name.eql(old.name)) break a;
-        } else return error.NotFound;
-        if(new.flags.lifecycle != old.flags.lifecycle) return error.TypeMismatch;
+        } else return error.Incompatible;
+        if(new.flags.lifecycle != old.flags.lifecycle) return error.Incompatible;
     }
     var added: usize = 0;
     for (actions) |*a| {
@@ -481,7 +481,10 @@ fn migrateState(old: ?*const abi.Struct, old_state: ?*anyopaque, new: ?*const ab
     const ns = new orelse return;
     const ob: []const u8 = if(old_state) |p| @as([*]const u8, @ptrCast(p))[0..os.size] else &.{};
     const nb: []u8 = if(new_state) |p| @as([*]u8, @ptrCast(p))[0..ns.size] else &.{};
-    try ir.migrate(os, ob, ns, nb);
+    ir.migrate(os, ob, ns, nb) catch |e| return switch(e) {
+        error.OutOfMemory => e,
+        else => error.Incompatible,
+    };
 }
 
 fn callPatch(host: *Host, sid: abi.ServerId, rt: *const abi.Runtime) void {
@@ -880,7 +883,7 @@ fn serverWrite(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructH
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     const o = out orelse return if(safety) .invalid_arg else unreachable;
     const hot = ctx.getServer(server) orelse return .invalid_arg;
-    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .unsupported;
+    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .denied;
     if(hot.state_hash != state) return .type_mismatch;
 
     o.* = hot.state;
@@ -890,7 +893,7 @@ fn serverRead(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructHa
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     const o = out orelse return if(safety) .invalid_arg else unreachable;
     const hot = ctx.getServer(server) orelse return .invalid_arg;
-    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .unsupported;
+    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .denied;
     if(hot.state_hash != state) return .type_mismatch;
 
     o.* = hot.state;
@@ -901,7 +904,7 @@ fn actionImpl(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.Struc
     const o = out orelse return if(safety) .invalid_arg else unreachable;
     const scold = ctx.getServerCold(action.server) orelse return .invalid_arg;
     const ahot = ctx.getAction(action) orelse return .invalid_arg;
-    if(safety and !scold.manifest.flags.pinned) return .unsupported;
+    if(safety and !scold.manifest.flags.pinned) return .denied;
     if(ahot.arg_hash != arg_hash or ahot.ret_hash != ret_hash) return .type_mismatch;
 
     o.* = ahot.func;
@@ -915,7 +918,7 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
     const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
     const acold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
     const scold = ctx.getServerCold(action.server) orelse return ctx.fail(.invalid_arg);
-    if(safety and !acold.manifest.flags.lifecycle) return ctx.fail(.type_mismatch);
+    if(safety and !acold.manifest.flags.lifecycle) return ctx.fail(.denied);
     if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return ctx.fail(.type_mismatch);
     if(safety and arg_hash != .none and arg == null) return ctx.fail(.invalid_arg);
     if(safety and ret_hash != .none and ret == null) return ctx.fail(.invalid_arg);
@@ -953,7 +956,7 @@ fn callPtr(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHa
     if(safety and ret_hash != .none and ret == null) return ctx.fail(.invalid_arg);
     if(safety) {
         const cold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
-        if(cold.manifest.flags.lifecycle) return ctx.fail(.type_mismatch);
+        if(cold.manifest.flags.lifecycle) return ctx.fail(.denied);
         if(cold.manifest.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
     }
 
@@ -970,19 +973,19 @@ fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgLi
     r.* = .empty;
     const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
     const cold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
-    if(safety and cold.manifest.flags.lifecycle) return ctx.fail(.type_mismatch);
+    if(safety and cold.manifest.flags.lifecycle) return ctx.fail(.denied);
     if(safety and cold.manifest.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
 
     const top = ctx.mark();
     var ret: ?[*]u8 = null;
-    if(cold.manifest.ret) |t| ret = ctx.push(t.size, t.alignment) orelse return ctx.fail(.out_of_memory);
+    if(cold.manifest.ret) |t| ret = ctx.push(t.size, t.alignment) orelse return ctx.fail(.capacity);
     const mark = ctx.mark();
 
     var arg: ?[*]u8 = null;
     if(cold.manifest.arg) |t| {
         arg = ctx.push(t.size, t.alignment) orelse {
             ctx.restore(top);
-            return ctx.fail(.out_of_memory);
+            return ctx.fail(.capacity);
         };
         const bytes = arg.?[0..t.size];
         if(cold.manifest.arg_default) |d| @memcpy(bytes, @as([*]const u8, @ptrCast(d))) else @memset(bytes, 0);
@@ -1031,7 +1034,7 @@ fn scratchPush(rt: ?*const abi.Runtime, size: u64, alignment: u64, out: ?*?*anyo
     const o = out orelse return if(safety) .invalid_arg else unreachable;
     if(safety and !validAlign(alignment)) return .invalid_arg;
 
-    o.* = ctx.push(size, alignment) orelse return .out_of_memory;
+    o.* = ctx.push(size, alignment) orelse return .capacity;
     return .ok;
 }
 fn scratchMark(rt: ?*const abi.Runtime) callconv(.c) u64 {
@@ -1118,8 +1121,8 @@ fn registerServer(b: ?*const abi.Builder, manifest: ?*const abi.ServerManifest) 
     }
 
     if(host.server_ids.contains(copy.name.slice())) return .duplicate;
-    if(host.server_count >= host.servers.len) return .out_of_memory;
-    if(actions.len > host.actions.len - host.action_count) return .out_of_memory;
+    if(host.server_count >= host.servers.len) return .capacity;
+    if(actions.len > host.actions.len - host.action_count) return .capacity;
     const prepared = host.prepareServer(&copy) catch return .out_of_memory;
     host.commitServer(copy, prepared, host.current_plugin);
     return .ok;

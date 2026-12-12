@@ -35,7 +35,7 @@ typedef struct {
     ((((uint32_t)(maj)) & KEEL_VERSION_MAJOR_MASK) << KEEL_VERSION_MAJOR_SHIFT) | \
     ((((uint32_t)(min)) & KEEL_VERSION_MINOR_MASK) << KEEL_VERSION_MINOR_SHIFT) | \
     ((((uint32_t)(pat)) & KEEL_VERSION_PATCH_MASK) << KEEL_VERSION_PATCH_SHIFT) }
-#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(0,3,1)
+#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(0,4,0)
 
 static inline uint8_t keel_version_fits(uint32_t major, uint32_t minor, uint32_t patch) {
     return major <= KEEL_VERSION_MAJOR_MASK && minor <= KEEL_VERSION_MINOR_MASK && patch <= KEEL_VERSION_PATCH_MASK;
@@ -107,6 +107,11 @@ typedef uint32_t KeelOutcome;
 #define KEEL_OUTCOME_VALUE_RANGE 10u
 #define KEEL_OUTCOME_STALE 11u
 #define KEEL_OUTCOME_WRONG_THREAD 12u
+#define KEEL_OUTCOME_DENIED 13u       /* the target doesn't allow this operation */
+#define KEEL_OUTCOME_CAPACITY 14u     /* a fixed limit was reached */
+#define KEEL_OUTCOME_CYCLE 15u        /* dependency loop */
+#define KEEL_OUTCOME_INCOMPATIBLE 16u /* a reload would break a reload rule */
+#define KEEL_OUTCOME_BUSY 17u         /* the quiet moment an operation needs could not be reached */
 #define KEEL_OUTCOME_USER_BASE 0x10000u /* server-defined codes start here; named per server */
 
 static inline uint8_t keel_outcome_is_ok(KeelOutcome o) { return o == KEEL_OUTCOME_OK; }
@@ -137,6 +142,7 @@ typedef uint32_t KeelActionFlags;
 
 typedef uint32_t KeelServerFlags;
 #define KEEL_SERVER_FLAG_PINNED 0x1u
+#define KEEL_SERVER_FLAG_NO_LIFECYCLE 0x2u /* has no lifecycle action, alive at registration */
 
 typedef uint32_t KeelValueKind;
 #define KEEL_VALUE_KIND_BOOL 0u
@@ -144,6 +150,8 @@ typedef uint32_t KeelValueKind;
 #define KEEL_VALUE_KIND_U64 2u
 #define KEEL_VALUE_KIND_F64 3u
 #define KEEL_VALUE_KIND_STR 4u
+#define KEEL_VALUE_KIND_SLICE 5u
+#define KEEL_VALUE_KIND_PTR 6u
 
 
 /* ################################################################################ */
@@ -243,7 +251,7 @@ typedef struct {
     KeelName name;
     KeelActionFlags flags;
     const KeelStruct *arg;
-    const void *arg_default;
+    const void *arg_default; /* required when arg is set */
     const KeelStruct *ret;
     KeelActionFn fn;
 } KeelActionManifest;
@@ -253,7 +261,7 @@ typedef struct {
     KeelVersion version;
     KeelServerFlags flags;
     const KeelStruct *state;
-    const void *state_default;
+    const void *state_default; /* required when state is set */
     KeelServerDeinitFn deinit;
     KeelServerPatchFn patch;
     const KeelActionManifest *actions;
@@ -302,7 +310,7 @@ typedef KeelOutcome (*KeelBuildFn)(const KeelBuilder *b);
 
 typedef struct {
     KeelValueKind kind;
-    union { uint8_t b; int64_t i; uint64_t u; double f; KeelName s; } v;
+    union { uint8_t b; int64_t i; uint64_t u; double f; KeelName str; KeelSlice slc; void *ptr; } v;
 } KeelScalar;
 
 typedef struct {

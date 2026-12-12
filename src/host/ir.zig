@@ -67,15 +67,19 @@ fn writeField(f: *const abi.Field, values: []const abi.Scalar, dst: []u8) abi.Er
     if(f.kind == .@"opaque") return error.Unsupported;
 
     switch(f.shape) {
-        .pointer => store(u64, dst, (try single(values, .u64)).v.u),
-        .slice => {
-            const s = (try single(values, .str)).v.s;
+        .pointer => store(?*anyopaque, dst, (try single(values, .ptr)).v.ptr),
+        .slice => if(f.kind == .text) {
+            const s = (try single(values, .str)).v.str;
             if(!s.isValid()) return error.InvalidArg;
             store(abi.Name, dst, s);
+        } else {
+            const s = (try single(values, .slice)).v.slc;
+            if(!s.isValid()) return error.InvalidArg;
+            store(abi.Slice(anyopaque), dst, s);
         },
         .@"inline" => {
             if(f.kind == .text) {
-                const text = (try single(values, .str)).v.s;
+                const text = (try single(values, .str)).v.str;
                 if(!text.isValid()) return error.InvalidArg;
                 const bytes = text.slice();
                 if(bytes.len > f.count) return error.ValueRange;
@@ -159,8 +163,8 @@ pub fn encode(s: *const abi.Struct, bytes: []const u8, scratch: std.mem.Allocato
 
 fn readField(f: *const abi.Field, src: []const u8, scratch: std.mem.Allocator) abi.Error![]const abi.Scalar {
     switch(f.shape) {
-        .pointer => return one(scratch, .fromU64(load(u64, src))),
-        .slice => return one(scratch, .fromStr(load(abi.Name, src))),
+        .pointer => return one(scratch, .fromPtr(load(?*anyopaque, src))),
+        .slice => return one(scratch, if(f.kind == .text) .fromStr(load(abi.Name, src)) else .fromSlice(load(abi.Slice(anyopaque), src))),
         .@"inline" => {
             if(f.kind == .text) {
                 const buf = src[0..f.count];
@@ -341,7 +345,7 @@ test "decode" {
         sampleArg("big", &.{.fromF64(-1.25)}),
         sampleArg("name", &.{.fromStr(.from("hi"))}),
         sampleArg("arr", &.{.fromU64(1)}),
-        sampleArg("ptr", &.{.fromU64(@intFromPtr(&x))}),
+        sampleArg("ptr", &.{.fromPtr(&x)}),
         sampleArg("view", &.{.fromStr(.from("borrowed"))}),
     };
     var t: Sample = .{};
@@ -389,11 +393,11 @@ test "encode" {
     try testing.expectEqual(@as(u8, 1), list[0].values.items()[0].v.b);
     try testing.expectEqual(@as(i64, -5), list[2].values.items()[0].v.i);
     try testing.expectEqual(@as(f64, 0.5), list[3].values.items()[0].v.f);
-    try testing.expectEqualStrings("hello", list[5].values.items()[0].v.s.slice());
+    try testing.expectEqualStrings("hello", list[5].values.items()[0].v.str.slice());
     try testing.expectEqual(@as(usize, 3), list[6].values.len);
     try testing.expectEqual(@as(u64, 30), list[6].values.items()[2].v.u);
-    try testing.expectEqual(@as(u64, @intFromPtr(&x)), list[7].values.items()[0].v.u);
-    try testing.expectEqual(t.view.ptr, list[8].values.items()[0].v.s.ptr);
+    try testing.expectEqual(@as(?*anyopaque, &x), list[7].values.items()[0].v.ptr);
+    try testing.expectEqual(t.view.ptr, list[8].values.items()[0].v.str.ptr);
 }
 
 test "round trip" {
