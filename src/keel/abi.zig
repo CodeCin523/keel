@@ -390,7 +390,7 @@ pub const StructHash = enum(u64) {
 
 
 // ################################################################################ //
-// # PACKAGE                                                                      # //
+// # PLUGIN                                                                       # //
 // ################################################################################ //
 
 pub const ServerDeinitFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime) callconv(.c) void;
@@ -423,7 +423,7 @@ pub const ServerManifest = extern struct {
     dependencies: ConstSlice(Dependency),
 };
 
-pub const PackageManifest = extern struct {
+pub const PluginManifest = extern struct {
     abi: Version,
     name: Name,
     version: Version,
@@ -435,7 +435,7 @@ pub const PackageManifest = extern struct {
 // # EXPORT                                                                       # //
 // ################################################################################ //
 
-pub const export_symbol_package = "keel_package";
+pub const export_symbol_plugin = "keel_plugin";
 pub const export_symbol_build = "keel_build";
 
 /// C: `KeelBuildFn`
@@ -562,7 +562,7 @@ comptime {
         .{ FieldKind, 4 },       .{ FieldShape, 4 },        .{ ActionFlags, 4 },
         .{ ServerFlags, 4 },     .{ ValueKind, 4 },         .{ Field, 48 },
         .{ Struct, 48 },         .{ StructHash, 8 },        .{ Dependency, 24 },
-        .{ ActionManifest, 56 }, .{ ServerManifest, 88 },   .{ PackageManifest, 48 },
+        .{ ActionManifest, 56 }, .{ ServerManifest, 88 },   .{ PluginManifest, 48 },
         .{ Scalar, 24 },         .{ Arg, 32 },              .{ ArgList, 16 },
         .{ Runtime, 168 },       .{ Builder, 24 },
     };
@@ -570,7 +570,7 @@ comptime {
         if (@sizeOf(e[0]) != e[1])
             @compileError(std.fmt.comptimePrint("{s}: size {d}, expected {d}", .{ @typeName(e[0]), @sizeOf(e[0]), e[1] }));
     }
-    if (@offsetOf(PackageManifest, "abi") != 0) @compileError("abi must be first");
+    if (@offsetOf(PluginManifest, "abi") != 0) @compileError("abi must be first");
     if (@offsetOf(Runtime, "abi") != 0) @compileError("abi must be first");
     if (@offsetOf(Builder, "abi") != 0) @compileError("abi must be first");
 }

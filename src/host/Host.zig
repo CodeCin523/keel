@@ -39,13 +39,13 @@ const ServerCold = struct {
     manifest: abi.ServerManifest,
     action_ids: std.StringArrayHashMapUnmanaged(abi.ActionId),
     alive: std.atomic.Value(bool),
-    package: u16,
+    plugin: u16,
 };
 
 const Library = struct {
     file: []const u8,
     hash: u64,
-    package: abi.Name,
+    plugin: abi.Name,
     version: abi.Version,
     images: u32,
 };
@@ -88,7 +88,7 @@ libraries: std.ArrayList(std.DynLib),
 records: std.ArrayList(Library),
 patch_dirs: std.ArrayList([]const u8),
 retired: std.ArrayList(Retired),
-current_package: u16,
+current_plugin: u16,
 staging: ?*std.ArrayList(abi.ServerManifest),
 arena: std.heap.ArenaAllocator,
 
@@ -129,7 +129,7 @@ pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !
         .records = .empty,
         .patch_dirs = .empty,
         .retired = .empty,
-        .current_package = 0,
+        .current_plugin = 0,
         .staging = null,
         .arena = .init(gpa),
     };
@@ -148,18 +148,18 @@ pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !
 pub fn build(host: *Host, dir_path: []const u8) !void {
     std.debug.assert(host.state == .building);
 
-    const Package = struct {
+    const Plugin = struct {
         lib: std.DynLib,
-        manifest: *const abi.PackageManifest,
+        manifest: *const abi.PluginManifest,
         build: abi.BuildFn,
         file: []const u8,
         hash: u64,
         done: bool,
     };
-    var packages: std.ArrayList(Package) = .empty;
-    defer packages.deinit(host.gpa);
+    var plugins: std.ArrayList(Plugin) = .empty;
+    defer plugins.deinit(host.gpa);
     var owned = false;
-    errdefer if(!owned) for (packages.items) |*p| p.lib.close();
+    errdefer if(!owned) for (plugins.items) |*p| p.lib.close();
 
     var dir = try std.Io.Dir.cwd().openDir(host.io, dir_path, .{.iterate = true});
     defer dir.close(host.io);
@@ -174,12 +174,12 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
         defer host.gpa.free(path);
         var lib = try std.DynLib.open(path);
         errdefer lib.close();
-        const manifest = lib.lookup(*const abi.PackageManifest, abi.export_symbol_package) orelse return error.MissingSymbol;
+        const manifest = lib.lookup(*const abi.PluginManifest, abi.export_symbol_plugin) orelse return error.MissingSymbol;
         const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
-        try packages.append(host.gpa, .{.lib = lib, .manifest = manifest, .build = build_fn, .file = file, .hash = hash, .done = false});
+        try plugins.append(host.gpa, .{.lib = lib, .manifest = manifest, .build = build_fn, .file = file, .hash = hash, .done = false});
     }
 
-    const list = packages.items;
+    const list = plugins.items;
     for (list, 0..) |p, i| {
         const m = p.manifest;
         if(!m.name.isValid() or m.name.len == 0 or !m.dependencies.isValid()) return error.InvalidArg;
@@ -190,7 +190,7 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
         }
         for (m.dependencies.items()) |dep| {
             if(!dep.name.isValid()) return error.InvalidArg;
-            const q = findPackage(list, dep.name) orelse return error.NotFound;
+            const q = findPlugin(list, dep.name) orelse return error.NotFound;
             if(!q.manifest.version.satisfies(dep.want)) return error.Version;
         }
     }
@@ -203,7 +203,7 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
         for (list, 0..) |*p, i| {
             if(p.done) continue;
             const ready = for (p.manifest.dependencies.items()) |dep| {
-                if(!findPackage(list, dep.name).?.done) break false;
+                if(!findPlugin(list, dep.name).?.done) break false;
             } else true;
             if(!ready) continue;
             p.done = true;
@@ -219,7 +219,7 @@ pub fn build(host: *Host, dir_path: []const u8) !void {
     owned = true;
 
     for (order) |i| {
-        host.current_package = try host.addRecord(list[i].file, list[i].hash, list[i].manifest);
+        host.current_plugin = try host.addRecord(list[i].file, list[i].hash, list[i].manifest);
         list[i].build(&host.builder).check() catch |e| {
             host.state = .failed;
             host.main.setError(list[i].manifest.name.slice());
@@ -276,23 +276,23 @@ fn loadNew(host: *Host, dir_path: []const u8, file: []const u8, hash: u64) !void
     var lib = try std.DynLib.open(path);
     var keep = false;
     defer if(!keep) lib.close();
-    const manifest = lib.lookup(*const abi.PackageManifest, abi.export_symbol_package) orelse return error.MissingSymbol;
+    const manifest = lib.lookup(*const abi.PluginManifest, abi.export_symbol_plugin) orelse return error.MissingSymbol;
     const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
 
     if(!manifest.name.isValid() or manifest.name.len == 0 or !manifest.dependencies.isValid()) return error.InvalidArg;
     if(!abi.Version.abi.satisfies(manifest.abi)) return error.Version;
     for (host.records.items) |r| {
-        if(r.package.eql(manifest.name)) return error.Duplicate;
+        if(r.plugin.eql(manifest.name)) return error.Duplicate;
     }
     for (manifest.dependencies.items()) |dep| {
         const r = for (host.records.items) |r| {
-            if(r.package.eql(dep.name)) break r;
+            if(r.plugin.eql(dep.name)) break r;
         } else return error.NotFound;
         if(!r.version.satisfies(dep.want)) return error.Version;
     }
 
     try host.libraries.ensureUnusedCapacity(host.gpa, 1);
-    host.current_package = try host.addRecord(file, hash, manifest);
+    host.current_plugin = try host.addRecord(file, hash, manifest);
     host.libraries.appendAssumeCapacity(lib);
     keep = true;
 
@@ -317,10 +317,10 @@ fn reload(host: *Host, dir: std.Io.Dir, dir_path: []const u8, ri: u16, hash: u64
     var lib = try std.DynLib.open(path);
     var keep = false;
     defer if(!keep) lib.close();
-    const manifest = lib.lookup(*const abi.PackageManifest, abi.export_symbol_package) orelse return error.MissingSymbol;
+    const manifest = lib.lookup(*const abi.PluginManifest, abi.export_symbol_plugin) orelse return error.MissingSymbol;
     const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
     if(!abi.Version.abi.satisfies(manifest.abi)) return error.Version;
-    if(!manifest.name.eql(rec.package)) return error.InvalidArg;
+    if(!manifest.name.eql(rec.plugin)) return error.InvalidArg;
 
     var staged: std.ArrayList(abi.ServerManifest) = .empty;
     defer staged.deinit(host.gpa);
@@ -351,7 +351,7 @@ const Plan = struct {
 
 fn applyReload(host: *Host, ri: u16, staged: []const abi.ServerManifest) !void {
     for (host.server_cold.items) |*cold| {
-        if(cold.package != ri) continue;
+        if(cold.plugin != ri) continue;
         for (staged) |*m| {
             if(m.name.eql(cold.manifest.name)) break;
         } else {
@@ -378,7 +378,7 @@ fn applyReload(host: *Host, ri: u16, staged: []const abi.ServerManifest) !void {
         };
         const i = @intFromEnum(sid);
         const cold = &host.server_cold.items[i];
-        if(cold.package != ri) return error.Duplicate;
+        if(cold.plugin != ri) return error.Duplicate;
         if(cold.manifest.flags.pinned or m.flags.pinned) return error.Unsupported;
         const added = try checkActions(cold, m);
         try host.checkDependents(m);
@@ -529,7 +529,7 @@ pub fn deinit(host: *Host) void {
     host.* = undefined;
 }
 
-fn findPackage(list: anytype, name: abi.Name) ?@TypeOf(&list[0]) {
+fn findPlugin(list: anytype, name: abi.Name) ?@TypeOf(&list[0]) {
     for (list) |*p| {
         if(p.manifest.name.eql(name)) return p;
     }
@@ -547,12 +547,12 @@ fn hashFile(host: *Host, dir: std.Io.Dir, file: []const u8) !u64 {
     return std.hash.Wyhash.hash(0, bytes);
 }
 
-fn addRecord(host: *Host, file: []const u8, hash: u64, m: *const abi.PackageManifest) !u16 {
+fn addRecord(host: *Host, file: []const u8, hash: u64, m: *const abi.PluginManifest) !u16 {
     const a = host.arena.allocator();
     try host.records.append(host.gpa, .{
         .file = try a.dupe(u8, file),
         .hash = hash,
-        .package = try copyName(a, m.name),
+        .plugin = try copyName(a, m.name),
         .version = m.version,
         .images = 0,
     });
@@ -605,7 +605,7 @@ fn dropPrepared(host: *Host, m: *const abi.ServerManifest, prepared: *Prepared) 
     host.freeState(m.state, prepared.state);
 }
 
-fn commitServer(host: *Host, m: abi.ServerManifest, prepared: Prepared, package: u16) void {
+fn commitServer(host: *Host, m: abi.ServerManifest, prepared: Prepared, plugin: u16) void {
     var p = prepared;
     const sid: abi.ServerId = @enumFromInt(host.server_count);
     var has_lifecycle = false;
@@ -614,7 +614,7 @@ fn commitServer(host: *Host, m: abi.ServerManifest, prepared: Prepared, package:
         has_lifecycle = has_lifecycle or a.flags.lifecycle;
     }
     host.servers[host.server_count] = .{.state = p.state, .state_hash = .of(m.state)};
-    host.server_cold.appendAssumeCapacity(.{.manifest = m, .action_ids = p.action_ids, .alive = .init(false), .package = package});
+    host.server_cold.appendAssumeCapacity(.{.manifest = m, .action_ids = p.action_ids, .alive = .init(false), .plugin = plugin});
     host.server_ids.putAssumeCapacity(m.name.slice(), sid);
     host.server_count += 1;
     if(!has_lifecycle) host.markAlive(sid);
@@ -1121,7 +1121,7 @@ fn registerServer(b: ?*const abi.Builder, manifest: ?*const abi.ServerManifest) 
     if(host.server_count >= host.servers.len) return .out_of_memory;
     if(actions.len > host.actions.len - host.action_count) return .out_of_memory;
     const prepared = host.prepareServer(&copy) catch return .out_of_memory;
-    host.commitServer(copy, prepared, host.current_package);
+    host.commitServer(copy, prepared, host.current_plugin);
     return .ok;
 }
 

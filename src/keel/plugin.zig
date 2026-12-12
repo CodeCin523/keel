@@ -4,19 +4,19 @@ const decls = @import("decls.zig");
 
 
 // ################################################################################ //
-// # PACKAGES                                                                     # //
+// # PLUGINS                                                                      # //
 // ################################################################################ //
 
-pub const PackageOptions = struct {
+pub const PluginOptions = struct {
     name: []const u8,
     version: abi.Version,
     servers: []const type,
     dependencies: []const abi.Dependency = &.{},
 };
 
-pub fn Package(comptime options: PackageOptions) type {
+pub fn Plugin(comptime options: PluginOptions) type {
     return struct {
-        pub const manifest: abi.PackageManifest = .{
+        pub const manifest: abi.PluginManifest = .{
             .abi = .abi,
             .name = .from(options.name),
             .version = options.version,
@@ -34,8 +34,8 @@ pub fn Package(comptime options: PackageOptions) type {
     };
 }
 
-pub fn exportPackage(comptime options: PackageOptions) void {
-    const P = Package(options);
-    @export(&P.manifest, .{.name = decls.symbol.package});
+pub fn exportPlugin(comptime options: PluginOptions) void {
+    const P = Plugin(options);
+    @export(&P.manifest, .{.name = decls.symbol.plugin});
     @export(&P.build, .{.name = decls.symbol.build});
 }

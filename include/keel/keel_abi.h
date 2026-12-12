@@ -224,7 +224,7 @@ static inline KeelStructHash keel_struct_hash(const KeelStruct *t) {
 
 
 /* ################################################################################ */
-/* # PACKAGE                                                                      # */
+/* # PLUGIN                                                                       # */
 /* ################################################################################ */
 
 typedef struct KeelRuntime KeelRuntime;
@@ -235,7 +235,7 @@ typedef void (*KeelServerPatchFn)(void *state, const KeelRuntime *rt);
 typedef KeelOutcome (*KeelActionFn)(void *state, const KeelRuntime *rt, const void *arg, void *ret);
 
 typedef struct {
-    KeelName name; /* a server name, or a package name for package dependencies */
+    KeelName name; /* a server name, or a plugin name for plugin dependencies */
     KeelVersion want;
 } KeelDependency;
 
@@ -268,17 +268,17 @@ typedef struct {
     KeelVersion version;
     const KeelDependency *dependencies;
     uint64_t dependency_count;
-} KeelPackageManifest;
+} KeelPluginManifest;
 
 
 /* ################################################################################ */
 /* # EXPORT                                                                       # */
 /* ################################################################################ */
 
-/* A package exports exactly these two symbols:
- *   KEEL_EXPORT const KeelPackageManifest keel_package; (data symbol)
+/* A plugin exports exactly these two symbols:
+ *   KEEL_EXPORT const KeelPluginManifest keel_plugin; (data symbol)
  *   KEEL_EXPORT KeelOutcome keel_build(const KeelBuilder *b); (type KeelBuildFn) */
-#define KEEL_EXPORT_SYMBOL_PACKAGE "keel_package"
+#define KEEL_EXPORT_SYMBOL_PLUGIN "keel_plugin"
 #define KEEL_EXPORT_SYMBOL_BUILD "keel_build"
 
 typedef KeelOutcome (*KeelBuildFn)(const KeelBuilder *b);
@@ -426,13 +426,13 @@ KEEL_STATIC_ASSERT(sizeof(KeelStructHash) == 8, "KeelStructHash");
 KEEL_STATIC_ASSERT(sizeof(KeelDependency) == 24, "KeelDependency");
 KEEL_STATIC_ASSERT(sizeof(KeelActionManifest) == 56, "KeelActionManifest");
 KEEL_STATIC_ASSERT(sizeof(KeelServerManifest) == 88, "KeelServerManifest");
-KEEL_STATIC_ASSERT(sizeof(KeelPackageManifest) == 48, "KeelPackageManifest");
+KEEL_STATIC_ASSERT(sizeof(KeelPluginManifest) == 48, "KeelPluginManifest");
 KEEL_STATIC_ASSERT(sizeof(KeelScalar) == 24, "KeelScalar");
 KEEL_STATIC_ASSERT(sizeof(KeelArg) == 32, "KeelArg");
 KEEL_STATIC_ASSERT(sizeof(KeelArgList) == 16, "KeelArgList");
 KEEL_STATIC_ASSERT(sizeof(KeelRuntime) == 168, "KeelRuntime");
 KEEL_STATIC_ASSERT(sizeof(KeelBuilder) == 24, "KeelBuilder");
-KEEL_STATIC_ASSERT(offsetof(KeelPackageManifest, abi) == 0, "abi must be first");
+KEEL_STATIC_ASSERT(offsetof(KeelPluginManifest, abi) == 0, "abi must be first");
 KEEL_STATIC_ASSERT(offsetof(KeelRuntime, abi) == 0, "abi must be first");
 KEEL_STATIC_ASSERT(offsetof(KeelBuilder, abi) == 0, "abi must be first");
 

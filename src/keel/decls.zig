@@ -31,7 +31,7 @@ pub const field = struct {
 pub const action = "keel_action";
 
 pub const symbol = struct {
-    pub const package = abi.export_symbol_package;
+    pub const plugin = abi.export_symbol_plugin;
     pub const build = abi.export_symbol_build;
 };
 

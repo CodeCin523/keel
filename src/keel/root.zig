@@ -25,10 +25,10 @@ pub const Errors = errors.Errors;
 const server = @import("server.zig");
 pub const Server = server.Server;
 
-const package = @import("package.zig");
-pub const Package = package.Package;
-pub const PackageOptions = package.PackageOptions;
-pub const exportPackage = package.exportPackage;
+const plugin = @import("plugin.zig");
+pub const Plugin = plugin.Plugin;
+pub const PluginOptions = plugin.PluginOptions;
+pub const exportPlugin = plugin.exportPlugin;
 
 test {
     _ = @import("abi.zig");
@@ -37,5 +37,5 @@ test {
     _ = @import("action.zig");
     _ = @import("errors.zig");
     _ = @import("server.zig");
-    _ = @import("package.zig");
+    _ = @import("plugin.zig");
 }
