@@ -6,6 +6,7 @@ const builder_ = @import("builder.zig");
 
 const Host = @This();
 pub const Context = @import("Context.zig");
+pub const build_options = @import("keel_host_options");
 
 const safety = std.debug.runtime_safety;
 const context_chunk = 64;
@@ -221,6 +222,7 @@ pub fn start(host: *Host) keel.Runtime {
 }
 
 pub fn patch(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void {
+    if(comptime !build_options.hot_reload) @compileError("keel: Host.patch needs -Dhot-reload=true");
     std.debug.assert(host.state == .running);
     if(safety) {
         const owner = host.main.owner.load(.monotonic);
@@ -238,6 +240,7 @@ pub fn patch(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void 
 // ################################################################################ //
 
 pub fn closeGate(host: *Host) abi.Error!void {
+    if(comptime !build_options.thread_safe) return;
     _ = host.epoch.fetchAdd(1, .seq_cst);
     const deadline: std.Io.Clock.Timestamp = .fromNow(host.io, .{.raw = host.patch_timeout, .clock = .awake});
     while(true) {
@@ -255,6 +258,7 @@ pub fn closeGate(host: *Host) abi.Error!void {
 }
 
 pub fn openGate(host: *Host) void {
+    if(comptime !build_options.thread_safe) return;
     _ = host.epoch.fetchAdd(1, .seq_cst);
     host.io.futexWake(u32, &host.epoch.raw, std.math.maxInt(u32));
 }

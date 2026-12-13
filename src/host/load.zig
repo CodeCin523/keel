@@ -5,6 +5,7 @@ const abi = keel.abi;
 const ir = @import("ir.zig");
 const builder = @import("builder.zig");
 const Host = @import("Host.zig");
+const options = Host.build_options;
 
 const ServerCold = Host.ServerCold;
 const Library = Host.Library;
@@ -92,8 +93,8 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
         if(!isLibrary(entry)) continue;
         errdefer if(host.main.last_error_len == 0) host.main.setError(entry.name);
 
-        const hash = try hashFile(host, dir, entry.name);
-        const existing = findRecord(host, entry.name);
+        const hash = if(comptime options.hot_reload) try hashFile(host, dir, entry.name) else 0;
+        const existing = if(comptime options.hot_reload) findRecord(host, entry.name) else @as(?u16, null);
         if(existing) |ri| {
             if(host.records.items[ri].hash == hash) continue;
         }
@@ -269,6 +270,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
             plans.appendAssumeCapacity(.{.manifest = m, .candidate = st.candidate, .sid = null, .keep = false, .added = m.actions.len, .moved = false, .state = null, .prepared = null, .mark = .none});
             continue;
         };
+        if(comptime !options.hot_reload) unreachable;
         const i = @intFromEnum(sid);
         const cold = &host.server_cold.items[i];
         if(candidateOfRecord(host, cands, cold.plugin) != st.candidate) return error.Duplicate;
@@ -351,6 +353,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
             p.prepared = null;
             continue;
         };
+        if(comptime !options.hot_reload) unreachable;
         const i = @intFromEnum(sid);
         const cold = &host.server_cold.items[i];
         saved.appendAssumeCapacity(.{.sid = sid, .manifest = cold.manifest, .hot = host.servers[i], .added = p.added});
@@ -372,12 +375,14 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
     }
 
     const rt = &host.main.runtime;
-    for (patched.items) |sid| {
-        const outcome = callPatch(host, sid, rt);
-        if(outcome.isOk()) continue;
-        if(host.main.last_error_len == 0) host.main.setError(host.server_cold.items[@intFromEnum(sid)].manifest.name.slice());
-        undo(host, cands, record_of, old_records, saved.items, saved_actions.items, before);
-        return outcome.check();
+    if(comptime options.hot_reload) {
+        for (patched.items) |sid| {
+            const outcome = callPatch(host, sid, rt);
+            if(outcome.isOk()) continue;
+            if(host.main.last_error_len == 0) host.main.setError(host.server_cold.items[@intFromEnum(sid)].manifest.name.slice());
+            undo(host, cands, record_of, old_records, saved.items, saved_actions.items, before);
+            return outcome.check();
+        }
     }
 
     for (alive_order) |pi| host.markAlive(plans.items[pi].sid.?);

@@ -22,6 +22,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{.name = "keel", .module = keel}},
     });
+    const host_options = b.addOptions();
+    host_options.addOption(bool, "thread_safe", b.option(bool, "thread-safe", "Server locks, reload gate and safe points (default: true)") orelse true);
+    host_options.addOption(bool, "hot_reload", b.option(bool, "hot-reload", "Host.patch and everything reloading needs (default: true)") orelse true);
+    host_options.addOption(bool, "ir", b.option(bool, "ir", "call_ir and the IR conversions (default: true)") orelse true);
+    keel_host.addOptions("keel_host_options", host_options);
 
     b.addNamedLazyPath("include", b.path("include"));
     b.installDirectory(.{.source_dir = b.path("include"), .install_dir = .header, .install_subdir = ""});

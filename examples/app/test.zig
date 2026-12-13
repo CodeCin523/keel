@@ -80,6 +80,7 @@ test "call errors follow the action signature" {
 }
 
 test "dynamic path" {
+    if(comptime !Host.build_options.ir) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     var host: Host = undefined;
@@ -136,6 +137,7 @@ test "dynamic path" {
 }
 
 test "direct calls on pinned servers" {
+    if(comptime !Host.build_options.ir) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     var host: Host = undefined;
@@ -175,6 +177,7 @@ fn hasError(comptime T: type, comptime name: []const u8) bool {
 }
 
 test "patch" {
+    if(comptime !Host.build_options.hot_reload) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -228,6 +231,7 @@ fn replace(io: std.Io, from: []const u8, to: std.Io.Dir, name: []const u8) !void
 }
 
 test "refused reloads keep the old image" {
+    if(comptime !Host.build_options.hot_reload) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();

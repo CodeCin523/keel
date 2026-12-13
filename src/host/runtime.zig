@@ -5,6 +5,7 @@ const ir = @import("ir.zig");
 const Context = @import("Context.zig");
 
 const safety = std.debug.runtime_safety;
+const options = @import("Host.zig").build_options;
 const validAlign = Context.validAlign;
 
 
@@ -122,6 +123,7 @@ fn serverRead(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructHa
 }
 fn safepoint(rt: ?*const abi.Runtime, window_ns: u64) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
+    if(comptime !options.thread_safe) return .ok;
     if(ctx.non_pinned != 0 or ctx.held != 0) return .bad_state;
     const host = ctx.host;
     if(ctx == host.main) return .ok;
@@ -157,6 +159,7 @@ fn serverEnterWrite(rt: ?*const abi.Runtime, server: abi.ServerId) callconv(.c) 
 }
 fn serverLeave(rt: ?*const abi.Runtime, server: abi.ServerId) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
+    if(comptime !options.thread_safe) return .ok;
     if(safety and (ctx.getServer(server) == null or ctx.holds[@intFromEnum(server)] == 0)) return .bad_state;
     ctx.leaveServer(server);
     ctx.gateOut();
@@ -244,6 +247,10 @@ fn callPtr(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHa
 fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgList, rets: ?*abi.ArgList) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.last_error_len = 0;
+    if(comptime !options.ir) {
+        if(rets) |r| r.* = .empty;
+        return ctx.fail(.unsupported);
+    }
     const a = args orelse return if(safety) ctx.fail(.invalid_arg) else unreachable;
     const r = rets orelse return if(safety) ctx.fail(.invalid_arg) else unreachable;
     r.* = .empty;

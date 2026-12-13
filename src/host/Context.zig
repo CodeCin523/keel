@@ -5,6 +5,7 @@ const Host = @import("Host.zig");
 const runtime_ = @import("runtime.zig");
 
 const Context = @This();
+const options = Host.build_options;
 
 const safety = std.debug.runtime_safety;
 const ServerHot = Host.ServerHot;
@@ -52,12 +53,14 @@ pub fn init(ctx: *Context, host: *Host, scratch: []u8, holds: []u16) void {
 }
 
 pub inline fn gateIn(ctx: *Context) void {
+    if(comptime !options.thread_safe) return;
     const depth = ctx.depth.raw;
     if(depth != 0 or ctx == ctx.host.main) return ctx.depth.store(depth + 1, .monotonic);
     ctx.rejoin(1);
 }
 
 pub inline fn gateOut(ctx: *Context) void {
+    if(comptime !options.thread_safe) return;
     const depth = ctx.depth.raw - 1;
     ctx.depth.store(depth, .release);
     if(depth == 0 and ctx.host.epoch.load(.monotonic) & 1 != 0) ctx.host.drain();
@@ -79,6 +82,7 @@ pub fn waitReload(ctx: *Context, epoch: u32) void {
 }
 
 pub inline fn enterServer(ctx: *Context, server: abi.ServerId, write: bool) abi.Outcome {
+    if(comptime !options.thread_safe) return .ok;
     const i = @intFromEnum(server);
     const guard = &ctx.host.guards[i];
     const h = ctx.holds[i];
@@ -109,6 +113,7 @@ pub fn enter(ctx: *Context, server: abi.ServerId, write: bool) abi.Outcome {
 }
 
 pub inline fn leaveServer(ctx: *Context, server: abi.ServerId) void {
+    if(comptime !options.thread_safe) return;
     const i = @intFromEnum(server);
     const guard = &ctx.host.guards[i];
     const h = ctx.holds[i];
