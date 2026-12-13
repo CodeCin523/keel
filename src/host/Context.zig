@@ -28,6 +28,7 @@ next_free: ?*Context,
 owner: if(safety) std.atomic.Value(std.Thread.Id) else void,
 
 depth: std.atomic.Value(u32),
+parked: std.atomic.Value(bool),
 holds: []u16,
 held: u32,
 non_pinned: u32,
@@ -45,6 +46,7 @@ pub fn init(ctx: *Context, host: *Host, scratch: []u8, holds: []u16) void {
         .next_free = null,
         .owner = if(safety) .init(0) else {},
         .depth = .init(0),
+        .parked = .init(false),
         .holds = holds,
         .held = 0,
         .non_pinned = 0,
@@ -103,9 +105,11 @@ pub inline fn enterServer(ctx: *Context, server: abi.ServerId, write: bool) abi.
 
 pub fn enter(ctx: *Context, server: abi.ServerId, write: bool) abi.Outcome {
     ctx.gateIn();
-    if(ctx.getServer(server) == null) {
-        ctx.gateOut();
-        return .invalid_arg;
+    if(safety) {
+        if(ctx.parked.raw or !ctx.validServer(server)) {
+            ctx.gateOut();
+            return if(ctx.parked.raw) .bad_state else .invalid_arg;
+        }
     }
     const o = ctx.enterServer(server, write);
     if(!o.isOk()) ctx.gateOut();
@@ -141,28 +145,24 @@ pub inline fn fromRt(rt: ?*const abi.Runtime) abi.Error!*Context {
     return ctx;
 }
 
-pub inline fn getServer(ctx: *Context, server: abi.ServerId) ?*ServerHot {
-    const i = @intFromEnum(server);
-    if(safety and i >= ctx.host.server_count) return null;
-    return &ctx.host.servers[i];
+pub fn validServer(ctx: *Context, server: abi.ServerId) bool {
+    return @intFromEnum(server) < ctx.host.server_count;
 }
-pub inline fn getAction(ctx: *Context, action: abi.ActionId) ?*ActionHot {
-    if(safety and @intFromEnum(action.server) >= ctx.host.server_count) return null;
-    const i = @intFromEnum(action.action);
-    if(safety and i >= ctx.host.action_count) return null;
-    return &ctx.host.actions[i];
+pub fn validAction(ctx: *Context, action: abi.ActionId) bool {
+    return @intFromEnum(action.server) < ctx.host.server_count and @intFromEnum(action.action) < ctx.host.action_count;
 }
 
-pub inline fn getServerCold(ctx: *Context, server: abi.ServerId) ?*ServerCold {
-    const i = @intFromEnum(server);
-    if(safety and i >= ctx.host.server_cold.items.len) return null;
-    return &ctx.host.server_cold.items[i];
+pub inline fn getServer(ctx: *Context, server: abi.ServerId) *ServerHot {
+    return &ctx.host.servers[@intFromEnum(server)];
 }
-pub inline fn getActionCold(ctx: *Context, action: abi.ActionId) ?*ActionCold {
-    if(safety and @intFromEnum(action.server) >= ctx.host.server_cold.items.len) return null;
-    const i = @intFromEnum(action.action);
-    if(safety and i >= ctx.host.action_cold.items.len) return null;
-    return &ctx.host.action_cold.items[i];
+pub inline fn getAction(ctx: *Context, action: abi.ActionId) *ActionHot {
+    return &ctx.host.actions[@intFromEnum(action.action)];
+}
+pub inline fn getServerCold(ctx: *Context, server: abi.ServerId) *ServerCold {
+    return &ctx.host.server_cold.items[@intFromEnum(server)];
+}
+pub inline fn getActionCold(ctx: *Context, action: abi.ActionId) *ActionCold {
+    return &ctx.host.action_cold.items[@intFromEnum(action.action)];
 }
 
 pub inline fn push(ctx: *Context, size: u64, alignment: u64) ?[*]u8 {

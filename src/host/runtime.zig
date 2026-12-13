@@ -15,7 +15,9 @@ const validAlign = Context.validAlign;
 
 fn runtimeCreate(rt: ?*const abi.Runtime, out: ?**const abi.Runtime) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
+    if(safety) {
+        if(out == null) return .invalid_arg;
+    }
     const host = ctx.host;
 
     host.mutex.lockUncancelable(host.io);
@@ -36,13 +38,15 @@ fn runtimeCreate(rt: ?*const abi.Runtime, out: ?**const abi.Runtime) callconv(.c
     new.init(host, scratch, holds);
     if(safety) host.live_contexts += 1;
 
-    o.* = &new.runtime;
+    out.?.* = &new.runtime;
     return .ok;
 }
 fn runtimeDestroy(rt: ?*const abi.Runtime) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     const host = ctx.host;
-    if(safety and ctx == host.main) return .bad_state;
+    if(safety) {
+        if(ctx == host.main) return .bad_state;
+    }
 
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
@@ -51,12 +55,44 @@ fn runtimeDestroy(rt: ?*const abi.Runtime) callconv(.c) abi.Outcome {
     return .ok;
 }
 
+fn parkEnter(rt: ?*const abi.Runtime) callconv(.c) abi.Outcome {
+    const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
+    if(safety) {
+        if(ctx.parked.raw or ctx.non_pinned != 0 or ctx.held != 0) return .bad_state;
+    }
+    ctx.parked.store(true, .seq_cst);
+    if(comptime !options.thread_safe or !options.hot_reload) return .ok;
+    if(ctx.host.epoch.load(.seq_cst) & 1 != 0) ctx.host.drain();
+    return .ok;
+}
+fn parkLeave(rt: ?*const abi.Runtime) callconv(.c) abi.Outcome {
+    const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
+    if(safety) {
+        if(!ctx.parked.raw) return .bad_state;
+    }
+    if(comptime !options.thread_safe or !options.hot_reload) {
+        ctx.parked.store(false, .seq_cst);
+        return .ok;
+    }
+    while(true) {
+        ctx.parked.store(false, .seq_cst);
+        const epoch = ctx.host.epoch.load(.seq_cst);
+        if(epoch & 1 == 0 or ctx == ctx.host.main) return .ok;
+        ctx.parked.store(true, .seq_cst);
+        ctx.host.drain();
+        ctx.waitReload(epoch);
+    }
+}
+
 fn findServer(rt: ?*const abi.Runtime, name: abi.Name, out: ?*abi.ServerId) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.gateIn();
     defer ctx.gateOut();
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
-    if(safety and !name.isValid()) return .invalid_arg;
+    if(safety) {
+        if(ctx.parked.raw) return .bad_state;
+        if(out == null or !name.isValid()) return .invalid_arg;
+    }
+    const o = out.?;
 
     o.* = ctx.host.server_ids.get(name.slice()) orelse .invalid;
     return if(o.*.isValid()) .ok else .not_found;
@@ -65,11 +101,13 @@ fn findAction(rt: ?*const abi.Runtime, server: abi.ServerId, name: abi.Name, out
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.gateIn();
     defer ctx.gateOut();
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
-    if(safety and !name.isValid()) return .invalid_arg;
-    const cold = ctx.getServerCold(server) orelse return .invalid_arg;
+    if(safety) {
+        if(ctx.parked.raw) return .bad_state;
+        if(out == null or !name.isValid() or !ctx.validServer(server)) return .invalid_arg;
+    }
+    const o = out.?;
 
-    o.* = cold.action_ids.get(name.slice()) orelse .invalid;
+    o.* = ctx.getServerCold(server).action_ids.get(name.slice()) orelse .invalid;
     return if(o.*.isValid()) .ok else .not_found;
 }
 
@@ -77,7 +115,11 @@ fn serverInfo(rt: ?*const abi.Runtime, server: abi.ServerId, state: ?*?*const ab
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.gateIn();
     defer ctx.gateOut();
-    const cold = ctx.getServerCold(server) orelse return .invalid_arg;
+    if(safety) {
+        if(ctx.parked.raw) return .bad_state;
+        if(!ctx.validServer(server)) return .invalid_arg;
+    }
+    const cold = ctx.getServerCold(server);
 
     if(state) |p| p.* = cold.manifest.state;
     if(version) |p| p.* = cold.manifest.version;
@@ -89,7 +131,11 @@ fn actionInfo(rt: ?*const abi.Runtime, action: abi.ActionId, arg: ?*?*const abi.
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.gateIn();
     defer ctx.gateOut();
-    const cold = ctx.getActionCold(action) orelse return .invalid_arg;
+    if(safety) {
+        if(ctx.parked.raw) return .bad_state;
+        if(!ctx.validAction(action)) return .invalid_arg;
+    }
+    const cold = ctx.getActionCold(action);
 
     if(arg) |p| p.* = cold.manifest.arg;
     if(ret) |p| p.* = cold.manifest.ret;
@@ -101,51 +147,45 @@ fn serverWrite(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructH
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.gateIn();
     defer ctx.gateOut();
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
-    const hot = ctx.getServer(server) orelse return .invalid_arg;
-    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .denied;
+    if(safety) {
+        if(ctx.parked.raw) return .bad_state;
+        if(out == null or !ctx.validServer(server)) return .invalid_arg;
+    }
+    if(!ctx.getServerCold(server).manifest.flags.pinned) return .denied;
+    const hot = ctx.getServer(server);
     if(hot.state_hash != state) return .type_mismatch;
 
-    o.* = hot.state;
+    out.?.* = hot.state;
     return .ok;
 }
 fn serverRead(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructHash, out: ?*?*const anyopaque) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.gateIn();
     defer ctx.gateOut();
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
-    const hot = ctx.getServer(server) orelse return .invalid_arg;
-    if(safety and !(ctx.getServerCold(server) orelse return .invalid_arg).manifest.flags.pinned) return .denied;
+    if(safety) {
+        if(ctx.parked.raw) return .bad_state;
+        if(out == null or !ctx.validServer(server)) return .invalid_arg;
+    }
+    if(!ctx.getServerCold(server).manifest.flags.pinned) return .denied;
+    const hot = ctx.getServer(server);
     if(hot.state_hash != state) return .type_mismatch;
 
-    o.* = hot.state;
+    out.?.* = hot.state;
     return .ok;
 }
-fn safepoint(rt: ?*const abi.Runtime, window_ns: u64) callconv(.c) abi.Outcome {
+fn actionImpl(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHash, ret_hash: abi.StructHash, out: ?*?abi.ActionFn) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
-    if(comptime !options.thread_safe) return .ok;
-    if(ctx.non_pinned != 0 or ctx.held != 0) return .bad_state;
-    const host = ctx.host;
-    if(ctx == host.main) return .ok;
-
-    const depth = ctx.depth.raw;
-    ctx.depth.store(0, .seq_cst);
-    var seen = host.epoch.load(.seq_cst);
-    if(seen & 1 != 0) host.drain();
-    const deadline: std.Io.Clock.Timestamp = .fromNow(host.io, .{.raw = .fromNanoseconds(window_ns), .clock = .awake});
-    while(true) {
-        if(seen & 1 != 0) {
-            ctx.waitReload(seen);
-            break;
-        }
-        if(std.Io.Clock.Timestamp.now(host.io, .awake).compare(.gte, deadline)) break;
-        host.io.futexWaitTimeout(u32, &host.epoch.raw, seen, .{.deadline = deadline}) catch {};
-        const epoch = host.epoch.load(.seq_cst);
-        if(epoch == seen) continue;
-        if(epoch & 1 == 0) break;
-        seen = epoch;
+    ctx.gateIn();
+    defer ctx.gateOut();
+    if(safety) {
+        if(ctx.parked.raw) return .bad_state;
+        if(out == null or !ctx.validAction(action)) return .invalid_arg;
     }
-    ctx.rejoin(depth);
+    if(!ctx.getServerCold(action.server).manifest.flags.pinned) return .denied;
+    const hot = ctx.getAction(action);
+    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return .type_mismatch;
+
+    out.?.* = hot.func;
     return .ok;
 }
 
@@ -159,24 +199,13 @@ fn serverEnterWrite(rt: ?*const abi.Runtime, server: abi.ServerId) callconv(.c) 
 }
 fn serverLeave(rt: ?*const abi.Runtime, server: abi.ServerId) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
+    if(safety) {
+        if(!ctx.validServer(server)) return .invalid_arg;
+        if(options.thread_safe and ctx.holds[@intFromEnum(server)] == 0) return .bad_state;
+    }
     if(comptime !options.thread_safe) return .ok;
-    if(safety and (ctx.getServer(server) == null or ctx.holds[@intFromEnum(server)] == 0)) return .bad_state;
     ctx.leaveServer(server);
     ctx.gateOut();
-    return .ok;
-}
-
-fn actionImpl(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHash, ret_hash: abi.StructHash, out: ?*?abi.ActionFn) callconv(.c) abi.Outcome {
-    const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
-    ctx.gateIn();
-    defer ctx.gateOut();
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
-    const scold = ctx.getServerCold(action.server) orelse return .invalid_arg;
-    const ahot = ctx.getAction(action) orelse return .invalid_arg;
-    if(safety and !scold.manifest.flags.pinned) return .denied;
-    if(ahot.arg_hash != arg_hash or ahot.ret_hash != ret_hash) return .type_mismatch;
-
-    o.* = ahot.func;
     return .ok;
 }
 
@@ -185,15 +214,18 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
     ctx.last_error_len = 0;
     ctx.gateIn();
     defer ctx.gateOut();
+    if(safety) {
+        if(ctx.parked.raw) return ctx.fail(.bad_state);
+        if(!ctx.validAction(action)) return ctx.fail(.invalid_arg);
+        if((arg_hash != .none and arg == null) or (ret_hash != .none and ret == null)) return ctx.fail(.invalid_arg);
+    }
     const host = ctx.host;
-    const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
-    const acold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
-    const scold = ctx.getServerCold(action.server) orelse return ctx.fail(.invalid_arg);
-    if(safety and !acold.manifest.flags.lifecycle) return ctx.fail(.denied);
+    const hot = ctx.getAction(action);
+    const acold = ctx.getActionCold(action);
+    const scold = ctx.getServerCold(action.server);
+    if(!acold.manifest.flags.lifecycle) return ctx.fail(.denied);
     if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return ctx.fail(.type_mismatch);
-    if(safety and arg_hash != .none and arg == null) return ctx.fail(.invalid_arg);
-    if(safety and ret_hash != .none and ret == null) return ctx.fail(.invalid_arg);
-    if(safety and acold.manifest.flags.main_thread and ctx != host.main) return ctx.fail(.wrong_thread);
+    if(acold.manifest.flags.main_thread and ctx != host.main) return ctx.fail(.wrong_thread);
 
     for (scold.manifest.dependencies.items()) |dep| {
         const sid = host.server_ids.get(dep.name.slice()) orelse {
@@ -226,15 +258,15 @@ fn callPtr(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHa
     ctx.last_error_len = 0;
     ctx.gateIn();
     defer ctx.gateOut();
-    const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
-    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return ctx.fail(.type_mismatch);
-    if(safety and arg_hash != .none and arg == null) return ctx.fail(.invalid_arg);
-    if(safety and ret_hash != .none and ret == null) return ctx.fail(.invalid_arg);
     if(safety) {
-        const cold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
-        if(cold.manifest.flags.lifecycle) return ctx.fail(.denied);
-        if(cold.manifest.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
+        if(ctx.parked.raw) return ctx.fail(.bad_state);
+        if(!ctx.validAction(action)) return ctx.fail(.invalid_arg);
+        if((arg_hash != .none and arg == null) or (ret_hash != .none and ret == null)) return ctx.fail(.invalid_arg);
     }
+    const hot = ctx.getAction(action);
+    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return ctx.fail(.type_mismatch);
+    if(hot.flags.lifecycle) return ctx.fail(.denied);
+    if(hot.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
 
     const entered = ctx.enterServer(action.server, !hot.flags.readonly);
     if(!entered.isOk()) return ctx.fail(entered);
@@ -247,19 +279,20 @@ fn callPtr(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHa
 fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgList, rets: ?*abi.ArgList) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
     ctx.last_error_len = 0;
-    if(comptime !options.ir) {
-        if(rets) |r| r.* = .empty;
-        return ctx.fail(.unsupported);
-    }
-    const a = args orelse return if(safety) ctx.fail(.invalid_arg) else unreachable;
-    const r = rets orelse return if(safety) ctx.fail(.invalid_arg) else unreachable;
-    r.* = .empty;
     ctx.gateIn();
     defer ctx.gateOut();
-    const hot = ctx.getAction(action) orelse return ctx.fail(.invalid_arg);
-    const cold = ctx.getActionCold(action) orelse return ctx.fail(.invalid_arg);
-    if(safety and cold.manifest.flags.lifecycle) return ctx.fail(.denied);
-    if(safety and cold.manifest.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
+    if(safety) {
+        if(ctx.parked.raw) return ctx.fail(.bad_state);
+        if(args == null or rets == null or !ctx.validAction(action)) return ctx.fail(.invalid_arg);
+    }
+    const a = args.?;
+    const r = rets.?;
+    r.* = .empty;
+    if(comptime !options.ir) return ctx.fail(.unsupported);
+    const hot = ctx.getAction(action);
+    const cold = ctx.getActionCold(action);
+    if(cold.manifest.flags.lifecycle) return ctx.fail(.denied);
+    if(cold.manifest.flags.main_thread and ctx != ctx.host.main) return ctx.fail(.wrong_thread);
 
     const top = ctx.mark();
     var ret: ?[*]u8 = null;
@@ -307,25 +340,29 @@ fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgLi
 
 fn alloc(rt: ?*const abi.Runtime, size: u64, alignment: u64, out: ?*?*anyopaque) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
-    if(safety and !validAlign(alignment)) return .invalid_arg;
+    if(safety) {
+        if(out == null or !validAlign(alignment)) return .invalid_arg;
+    }
 
-    o.* = ctx.host.gpa.rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse return .out_of_memory;
+    out.?.* = ctx.host.gpa.rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse return .out_of_memory;
     return .ok;
 }
 fn free(rt: ?*const abi.Runtime, ptr: ?*anyopaque, size: u64, alignment: u64) callconv(.c) void {
     const ctx = Context.fromRt(rt) catch return;
+    if(safety) {
+        if(!validAlign(alignment)) return;
+    }
     const p = ptr orelse return;
-    if(safety and !validAlign(alignment)) return;
 
     ctx.host.gpa.rawFree(@as([*]u8, @ptrCast(p))[0..size], .fromByteUnits(alignment), @returnAddress());
 }
 fn scratchPush(rt: ?*const abi.Runtime, size: u64, alignment: u64, out: ?*?*anyopaque) callconv(.c) abi.Outcome {
     const ctx = Context.fromRt(rt) catch |e| return .fromError(e);
-    const o = out orelse return if(safety) .invalid_arg else unreachable;
-    if(safety and !validAlign(alignment)) return .invalid_arg;
+    if(safety) {
+        if(out == null or !validAlign(alignment)) return .invalid_arg;
+    }
 
-    o.* = ctx.push(size, alignment) orelse return .capacity;
+    out.?.* = ctx.push(size, alignment) orelse return .capacity;
     return .ok;
 }
 fn scratchMark(rt: ?*const abi.Runtime) callconv(.c) u64 {
@@ -334,13 +371,17 @@ fn scratchMark(rt: ?*const abi.Runtime) callconv(.c) u64 {
 }
 fn scratchRestore(rt: ?*const abi.Runtime, m: u64) callconv(.c) void {
     const ctx = Context.fromRt(rt) catch return;
-    if(safety and m > ctx.scratch_cur) return;
+    if(safety) {
+        if(m > ctx.scratch_cur) return;
+    }
     ctx.restore(m);
 }
 
 fn setError(rt: ?*const abi.Runtime, message: abi.Name) callconv(.c) void {
     const ctx = Context.fromRt(rt) catch return;
-    if(safety and !message.isValid()) return;
+    if(safety) {
+        if(!message.isValid()) return;
+    }
     ctx.setError(message.slice());
 }
 fn lastError(rt: ?*const abi.Runtime) callconv(.c) abi.Name {
@@ -353,7 +394,8 @@ pub const template: abi.Runtime = .{
     .ctx = null,
     .runtime_create = runtimeCreate,
     .runtime_destroy = runtimeDestroy,
-    .safepoint = safepoint,
+    .park_enter = parkEnter,
+    .park_leave = parkLeave,
     .find_server = findServer,
     .find_action = findAction,
     .server_info = serverInfo,

@@ -273,7 +273,7 @@ pub fn othersIdle(host: *Host) bool {
     defer host.mutex.unlock(host.io);
     for (host.context_chunks.items) |chunk| {
         for (chunk) |*c| {
-            if(c.alive and c != host.main and c.depth.load(.seq_cst) != 0) return false;
+            if(c != host.main and c.depth.load(.seq_cst) != 0 and !c.parked.load(.seq_cst)) return false;
         }
     }
     return true;
@@ -394,6 +394,8 @@ pub fn acquireContext(host: *Host) abi.Error!*Context {
 pub fn releaseContext(host: *Host, ctx: *Context) void {
     ctx.alive = false;
     ctx.scratch_cur = 0;
+    ctx.depth.store(0, .seq_cst);
+    ctx.parked.store(false, .seq_cst);
     if(safety) return;
     ctx.next_free = host.free_contexts;
     host.free_contexts = ctx;

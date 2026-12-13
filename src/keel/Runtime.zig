@@ -16,6 +16,7 @@ raw: *const abi.Runtime,
 pub fn Sid(comptime S: type) type {
     return struct {
         id: abi.ServerId,
+        unguarded: bool,
 
         pub const Server = S;
     };
@@ -41,7 +42,9 @@ pub fn Direct(comptime A: type) type {
 pub fn server(rt: Rt, comptime S: type) abi.Error!Sid(S) {
     var sid: abi.ServerId = .invalid;
     try rt.raw.find_server(rt.raw, .from(servers.Decls(S).name), &sid).check();
-    return .{.id = sid};
+    var flags: abi.ServerFlags = .{};
+    try rt.raw.server_info(rt.raw, sid, null, null, &flags, null).check();
+    return .{.id = sid, .unguarded = flags.pinned and flags.self_sync};
 }
 
 pub fn read(rt: Rt, sid: anytype) abi.Error!*const @TypeOf(sid).Server {
@@ -256,24 +259,35 @@ fn scratchAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: us
 // # THREADS                                                                      # //
 // ################################################################################ //
 
-pub fn safepoint(rt: Rt, window: std.Io.Duration) abi.Error!void {
-    try rt.raw.safepoint(rt.raw, @intCast(@max(window.nanoseconds, 0))).check();
+pub fn parkEnter(rt: Rt) abi.Error!void {
+    try rt.raw.park_enter(rt.raw).check();
+}
+
+pub fn parkLeave(rt: Rt) abi.Error!void {
+    try rt.raw.park_leave(rt.raw).check();
 }
 
 pub fn enterRead(rt: Rt, sid: anytype) abi.Error!void {
+    if(unguarded(sid)) return;
     try rt.raw.server_enter_read(rt.raw, serverId(sid)).check();
 }
 
 pub fn enterWrite(rt: Rt, sid: anytype) abi.Error!void {
+    if(unguarded(sid)) return;
     try rt.raw.server_enter_write(rt.raw, serverId(sid)).check();
 }
 
 pub fn leave(rt: Rt, sid: anytype) abi.Error!void {
+    if(unguarded(sid)) return;
     try rt.raw.server_leave(rt.raw, serverId(sid)).check();
 }
 
 fn serverId(sid: anytype) abi.ServerId {
     return if(@TypeOf(sid) == abi.ServerId) sid else sid.id;
+}
+
+fn unguarded(sid: anytype) bool {
+    return if(@TypeOf(sid) == abi.ServerId) false else sid.unguarded;
 }
 
 

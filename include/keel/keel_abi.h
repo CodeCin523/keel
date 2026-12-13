@@ -35,7 +35,7 @@ typedef struct {
     ((((uint32_t)(maj)) & KEEL_VERSION_MAJOR_MASK) << KEEL_VERSION_MAJOR_SHIFT) | \
     ((((uint32_t)(min)) & KEEL_VERSION_MINOR_MASK) << KEEL_VERSION_MINOR_SHIFT) | \
     ((((uint32_t)(pat)) & KEEL_VERSION_PATCH_MASK) << KEEL_VERSION_PATCH_SHIFT) }
-#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(0,5,0)
+#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(0,6,0)
 
 static inline uint8_t keel_version_fits(uint32_t major, uint32_t minor, uint32_t patch) {
     return major <= KEEL_VERSION_MAJOR_MASK && minor <= KEEL_VERSION_MINOR_MASK && patch <= KEEL_VERSION_PATCH_MASK;
@@ -335,10 +335,7 @@ typedef struct {
 
 typedef KeelOutcome (*KeelRuntimeCreateFn)(const KeelRuntime *rt, const KeelRuntime **out);
 typedef KeelOutcome (*KeelRuntimeDestroyFn)(const KeelRuntime *rt);
-/* Makes the thread available to reloads for up to window_ns: sleeps for the window, or returns
- * once a reload that started during it is finished. Only valid when every call the thread is inside
- * belongs to a pinned server and it is inside no server_enter_*. */
-typedef KeelOutcome (*KeelSafepointFn)(const KeelRuntime *rt, uint64_t window_ns);
+typedef KeelOutcome (*KeelParkFn)(const KeelRuntime *rt);
 
 typedef KeelOutcome (*KeelFindServerFn)(const KeelRuntime *rt, KeelName name, KeelServerId *out);
 typedef KeelOutcome (*KeelFindActionFn)(const KeelRuntime *rt, KeelServerId server, KeelName name, KeelActionId *out);
@@ -383,7 +380,8 @@ struct KeelRuntime {
 
     KeelRuntimeCreateFn runtime_create;
     KeelRuntimeDestroyFn runtime_destroy;
-    KeelSafepointFn safepoint;
+    KeelParkFn park_enter;
+    KeelParkFn park_leave;
 
     KeelFindServerFn find_server;
     KeelFindActionFn find_action;
@@ -452,7 +450,7 @@ KEEL_STATIC_ASSERT(sizeof(KeelPluginManifest) == 48, "KeelPluginManifest");
 KEEL_STATIC_ASSERT(sizeof(KeelScalar) == 24, "KeelScalar");
 KEEL_STATIC_ASSERT(sizeof(KeelArg) == 32, "KeelArg");
 KEEL_STATIC_ASSERT(sizeof(KeelArgList) == 16, "KeelArgList");
-KEEL_STATIC_ASSERT(sizeof(KeelRuntime) == 200, "KeelRuntime");
+KEEL_STATIC_ASSERT(sizeof(KeelRuntime) == 208, "KeelRuntime");
 KEEL_STATIC_ASSERT(sizeof(KeelBuilder) == 24, "KeelBuilder");
 KEEL_STATIC_ASSERT(offsetof(KeelPluginManifest, abi) == 0, "abi must be first");
 KEEL_STATIC_ASSERT(offsetof(KeelRuntime, abi) == 0, "abi must be first");
