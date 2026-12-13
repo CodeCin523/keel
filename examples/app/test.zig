@@ -204,20 +204,20 @@ test "patch" {
     try testing.expectEqual(@as(i64, 15), (try rt.call(add, .{.amount = 5})).total);
 
     try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
-    try host.patch(dir);
+    try host.patch(dir, .fromMilliseconds(1000));
     try testing.expectEqual(@as(i64, 25), (try rt.call(add, .{.amount = 5})).total);
     try testing.expectEqual(@as(u32, 1), (try rt.call(patches, .{})).patches);
     try testing.expectEqual(keel.Version.init(0, 1, 2), (try rt.serverInfo(counter.id)).version);
 
     try replace(io, options.counter_v3_dir, tmp.dir, "counter" ++ lib);
-    try host.patch(dir);
+    try host.patch(dir, .fromMilliseconds(1000));
     try testing.expectEqual(@as(i64, 27), (try rt.call(add, .{.amount = 1})).total);
     try testing.expectEqual(@as(i64, 31), (try rt.call(relay, .{.amount = 2})).total);
     try testing.expectEqual(@as(u32, 2), (try rt.call(patches, .{})).patches);
     const state = (try rt.serverInfo(counter.id)).state.?;
     try testing.expectEqualStrings("history", state.fields.items()[state.fields.len - 1].name.slice());
 
-    try host.patch(dir);
+    try host.patch(dir, .fromMilliseconds(1000));
     try testing.expectEqual(@as(u32, 2), (try rt.call(patches, .{})).patches);
 }
 
@@ -262,14 +262,14 @@ test "refused reloads keep the old image" {
     };
     inline for (refused) |r| {
         try replace(io, r[0], tmp.dir, "counter" ++ lib);
-        try testing.expectError(r[1], host.patch(dir));
+        try testing.expectError(r[1], host.patch(dir, .fromMilliseconds(1000)));
         try testing.expectEqualStrings("counter", rt.lastError());
     }
     try testing.expectEqual(@as(i64, 16), (try rt.call(add, .{})).total);
     try testing.expectEqual(@as(u32, 0), (try rt.call(try rt.action(counter, .patches), .{})).patches);
 
     try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
-    try host.patch(dir);
+    try host.patch(dir, .fromMilliseconds(1000));
     try testing.expectEqual(@as(i64, 18), (try rt.call(add, .{})).total);
 }
 
