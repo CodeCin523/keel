@@ -5,6 +5,7 @@ const abi = keel.abi;
 const ir = @import("ir.zig");
 const builder = @import("builder.zig");
 const Host = @import("Host.zig");
+const Thread = Host.Thread;
 const options = Host.build_options;
 
 const ServerCold = Host.ServerCold;
@@ -51,7 +52,7 @@ const View = struct {
 // # LOADING                                                                      # //
 // ################################################################################ //
 
-pub fn load(host: *Host, dir_path: []const u8) !void {
+pub fn load(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void {
     var cands: std.ArrayList(Candidate) = .empty;
     defer cands.deinit(host.gpa);
     var committed = false;
@@ -72,14 +73,14 @@ pub fn load(host: *Host, dir_path: []const u8) !void {
         build_fn: {
             const outcome = cands.items[i].build(&host.builder);
             if(outcome.isOk()) break :build_fn;
-            if(host.main.last_error_len == 0) host.main.setError(cands.items[i].record.plugin.slice());
+            if(!Thread.hasError()) Thread.setError(cands.items[i].record.plugin.slice());
             return outcome.check();
         }
     }
     host.staging = null;
 
     const gated = host.state == .running;
-    if(gated) try host.closeGate();
+    if(gated) try host.closeGate(timeout);
     defer if(gated) host.openGate();
     try commit(host, cands.items, staged.items);
     committed = true;
@@ -91,7 +92,7 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
     var it = dir.iterate();
     while(try it.next(host.io)) |entry| {
         if(!isLibrary(entry)) continue;
-        errdefer if(host.main.last_error_len == 0) host.main.setError(entry.name);
+        errdefer if(!Thread.hasError()) Thread.setError(entry.name);
 
         const hash = if(comptime options.hot_reload) try hashFile(host, dir, entry.name) else 0;
         const existing = if(comptime options.hot_reload) findRecord(host, entry.name) else @as(?u16, null);
@@ -139,7 +140,7 @@ fn copyLibrary(host: *Host, dir: std.Io.Dir, dir_path: []const u8, file: []const
 
 fn checkPlugins(host: *Host, cands: []Candidate) abi.Error!void {
     for (cands, 0..) |*c, i| {
-        errdefer if(host.main.last_error_len == 0) host.main.setError(c.record.plugin.slice());
+        errdefer if(!Thread.hasError()) Thread.setError(c.record.plugin.slice());
         for (cands[0..i]) |*o| {
             if(o.record.plugin.eql(c.record.plugin)) return error.Duplicate;
         }
@@ -155,7 +156,7 @@ fn checkPlugins(host: *Host, cands: []Candidate) abi.Error!void {
     }
     for (host.records.items, 0..) |r, ri| {
         if(findCandidate(cands, r.plugin) != null) continue;
-        errdefer if(host.main.last_error_len == 0) host.main.setError(host.records.items[ri].plugin.slice());
+        errdefer if(!Thread.hasError()) Thread.setError(host.records.items[ri].plugin.slice());
         for (r.dependencies) |dep| {
             const v = pluginVersion(host, cands, dep.name) orelse return error.NotFound;
             if(!v.satisfies(dep.want)) return error.Version;
@@ -202,7 +203,7 @@ fn visitPlugin(host: *Host, cands: []Candidate, i: u16, order: []u16, n: *usize,
                 names[count] = cands[j].record.plugin;
                 count += 1;
             }
-            host.main.setCycle(names[0..count]);
+            Thread.setCycle(names[0..count]);
             return error.Cycle;
         },
         .none => {},
@@ -249,11 +250,11 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
     try plans.ensureTotalCapacity(host.gpa, staged.len);
 
     for (host.server_cold.items) |*cold| {
-        const ci = candidateOfRecord(host, cands, cold.plugin) orelse continue;
+        const ci = candidateOfRecord(cands, cold.plugin) orelse continue;
         for (staged) |*st| {
             if(st.candidate == ci and st.manifest.name.eql(cold.manifest.name)) break;
         } else {
-            host.main.setError(cold.manifest.name.slice());
+            Thread.setError(cold.manifest.name.slice());
             return error.Incompatible;
         }
     }
@@ -263,7 +264,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
     var moved: usize = 0;
     for (staged) |*st| {
         const m = &st.manifest;
-        errdefer if(host.main.last_error_len == 0) host.main.setError(m.name.slice());
+        errdefer if(!Thread.hasError()) Thread.setError(m.name.slice());
         const sid = host.server_ids.get(m.name.slice()) orelse {
             new_servers += 1;
             new_actions += m.actions.len;
@@ -273,7 +274,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
         if(comptime !options.hot_reload) unreachable;
         const i = @intFromEnum(sid);
         const cold = &host.server_cold.items[i];
-        if(candidateOfRecord(host, cands, cold.plugin) != st.candidate) return error.Duplicate;
+        if(candidateOfRecord(cands, cold.plugin) != st.candidate) return error.Duplicate;
         if(cold.manifest.flags.pinned or m.flags.pinned) {
             if(!cold.manifest.flags.pinned or !m.flags.pinned or !sameServer(&cold.manifest, m)) return error.Incompatible;
             plans.appendAssumeCapacity(.{.manifest = m, .candidate = st.candidate, .sid = sid, .keep = true, .added = 0, .moved = false, .state = null, .prepared = null, .mark = .done});
@@ -374,12 +375,12 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
         patched.appendAssumeCapacity(sid);
     }
 
-    const rt = &host.main.runtime;
+    const rt = &host.runtime;
     if(comptime options.hot_reload) {
         for (patched.items) |sid| {
             const outcome = callPatch(host, sid, rt);
             if(outcome.isOk()) continue;
-            if(host.main.last_error_len == 0) host.main.setError(host.server_cold.items[@intFromEnum(sid)].manifest.name.slice());
+            if(!Thread.hasError()) Thread.setError(host.server_cold.items[@intFromEnum(sid)].manifest.name.slice());
             undo(host, cands, record_of, old_records, saved.items, saved_actions.items, before);
             return outcome.check();
         }
@@ -439,8 +440,7 @@ fn undo(host: *Host, cands: []Candidate, record_of: []const u16, old_records: []
     host.libraries.shrinkRetainingCapacity(before.libraries);
 }
 
-fn candidateOfRecord(host: *Host, cands: []Candidate, ri: u16) ?u16 {
-    _ = host;
+fn candidateOfRecord(cands: []Candidate, ri: u16) ?u16 {
     for (cands, 0..) |c, i| {
         if(c.existing == ri) return @intCast(i);
     }
@@ -455,13 +455,13 @@ fn view(host: *Host, cands: []Candidate, plans: []const Plan, name: abi.Name) ?V
     }
     const sid = host.server_ids.get(name.slice()) orelse return null;
     const cold = &host.server_cold.items[@intFromEnum(sid)];
-    if(candidateOfRecord(host, cands, cold.plugin) != null) return null;
+    if(candidateOfRecord(cands, cold.plugin) != null) return null;
     return .{.version = cold.manifest.version, .flags = cold.manifest.flags, .alive = cold.alive.load(.acquire)};
 }
 
 fn checkServerDependencies(host: *Host, cands: []Candidate, plans: []const Plan) abi.Error!void {
     for (plans) |p| {
-        errdefer if(host.main.last_error_len == 0) host.main.setError(p.manifest.name.slice());
+        errdefer if(!Thread.hasError()) Thread.setError(p.manifest.name.slice());
         const alive = if(p.sid) |sid| host.server_cold.items[@intFromEnum(sid)].alive.load(.acquire) else p.manifest.flags.no_lifecycle;
         for (p.manifest.dependencies.items()) |dep| {
             const v = view(host, cands, plans, dep.name) orelse return error.NotFound;
@@ -471,8 +471,8 @@ fn checkServerDependencies(host: *Host, cands: []Candidate, plans: []const Plan)
         }
     }
     for (host.server_cold.items) |*cold| {
-        if(candidateOfRecord(host, cands, cold.plugin) != null) continue;
-        errdefer if(host.main.last_error_len == 0) host.main.setError(cold.manifest.name.slice());
+        if(candidateOfRecord(cands, cold.plugin) != null) continue;
+        errdefer if(!Thread.hasError()) Thread.setError(cold.manifest.name.slice());
         for (cold.manifest.dependencies.items()) |dep| {
             const v = view(host, cands, plans, dep.name) orelse return error.NotFound;
             if(!v.version.satisfies(dep.want)) return error.Version;
@@ -499,7 +499,7 @@ fn visitServer(host: *Host, plans: []Plan, i: u16, order: []u16, n: *usize) abi.
     switch(p.mark) {
         .done => return,
         .visiting => {
-            host.main.setError(p.manifest.name.slice());
+            Thread.setError(p.manifest.name.slice());
             return error.Cycle;
         },
         .none => {},
@@ -564,5 +564,7 @@ fn callPatch(host: *Host, sid: abi.ServerId, rt: *const abi.Runtime) abi.Outcome
     const cold = &host.server_cold.items[i];
     if(!cold.alive.load(.acquire)) return .ok;
     const f = cold.manifest.patch orelse return .ok;
+    const t = Thread.beginPatch();
+    defer Thread.endPatch(t);
     return f(host.servers[i].state, rt);
 }

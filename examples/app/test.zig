@@ -130,10 +130,6 @@ test "dynamic path" {
 
     rt.setError("custom");
     try testing.expectEqualStrings("custom", rt.lastError());
-
-    const child = try rt.create();
-    try testing.expectEqual(sid, try child.findServer("counter"));
-    try child.destroy();
 }
 
 test "direct calls on pinned servers" {
@@ -293,50 +289,37 @@ test "lifecycle dependencies" {
     try testing.expect((try rt.serverInfo(try rt.findServer("forwarder"))).alive);
 }
 
-test "runtimes" {
+test "threads" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     var host: Host = undefined;
     const rt = try start(&host, threaded.io());
     defer host.deinit();
 
-    var children: [70]keel.Runtime = undefined;
-    for (&children) |*c| c.* = try rt.create();
-    for (children) |c| _ = try c.findServer("counter");
-
-    if(std.debug.runtime_safety) {
-        var result: ?anyerror = null;
-        const thread = try std.Thread.spawn(.{}, useFrom, .{children[0], &result});
-        thread.join();
-        try testing.expectEqual(@as(?anyerror, error.WrongThread), result);
-    }
-
-    const fresh = try rt.create();
     var result: ?anyerror = error.Unexpected;
-    const thread = try std.Thread.spawn(.{}, useAndDestroy, .{fresh, &result});
+    const thread = try std.Thread.spawn(.{}, work, .{rt, &result});
     thread.join();
     try testing.expectEqual(@as(?anyerror, null), result);
 
-    for (children) |c| try c.destroy();
-    if(std.debug.runtime_safety) try testing.expectError(error.Stale, children[0].findServer("counter"));
+    if(std.debug.runtime_safety) {
+        try testing.expectError(error.BadState, rt.threadStart());
+        try testing.expectError(error.BadState, rt.threadExit());
+    }
 }
 
-fn useFrom(rt: keel.Runtime, result: *?anyerror) void {
-    _ = rt.findServer("counter") catch |e| {
-        result.* = e;
-        return;
-    };
-    result.* = null;
+fn work(rt: keel.Runtime, result: *?anyerror) void {
+    result.* = workErr(rt);
 }
 
-fn useAndDestroy(rt: keel.Runtime, result: *?anyerror) void {
-    _ = rt.findServer("counter") catch |e| {
-        result.* = e;
-        return;
-    };
-    rt.destroy() catch |e| {
-        result.* = e;
-        return;
-    };
-    result.* = null;
+fn workErr(rt: keel.Runtime) ?anyerror {
+    const double = rt.action(rt.server(Math) catch |e| return e, .double) catch |e| return e;
+    if(std.debug.runtime_safety) {
+        if(rt.call(double, .{.v = 1})) |_| return error.Unexpected else |e| if(e != error.BadState) return e;
+    }
+    rt.threadStart() catch |e| return e;
+    const v = rt.call(double, .{.v = 2}) catch |e| return e;
+    if(v.v != 4) return error.Unexpected;
+    rt.safepoint(0) catch |e| return e;
+    rt.threadExit() catch |e| return e;
+    return null;
 }

@@ -259,12 +259,16 @@ fn scratchAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: us
 // # THREADS                                                                      # //
 // ################################################################################ //
 
-pub fn parkEnter(rt: Rt) abi.Error!void {
-    try rt.raw.park_enter(rt.raw).check();
+pub fn threadStart(rt: Rt) abi.Error!void {
+    try rt.raw.thread_start(rt.raw).check();
 }
 
-pub fn parkLeave(rt: Rt) abi.Error!void {
-    try rt.raw.park_leave(rt.raw).check();
+pub fn threadExit(rt: Rt) abi.Error!void {
+    try rt.raw.thread_exit(rt.raw).check();
+}
+
+pub fn safepoint(rt: Rt, min_delay_ns: u64) abi.Error!void {
+    try rt.raw.safepoint(rt.raw, min_delay_ns).check();
 }
 
 pub fn enterRead(rt: Rt, sid: anytype) abi.Error!void {
@@ -292,7 +296,7 @@ fn unguarded(sid: anytype) bool {
 
 
 // ################################################################################ //
-// # ERRORS && RUNTIMES                                                           # //
+// # ERRORS                                                                       # //
 // ################################################################################ //
 
 pub fn lastError(rt: Rt) []const u8 {
@@ -301,14 +305,4 @@ pub fn lastError(rt: Rt) []const u8 {
 
 pub fn setError(rt: Rt, message: []const u8) void {
     rt.raw.set_error(rt.raw, .from(message));
-}
-
-pub fn create(rt: Rt) abi.Error!Rt {
-    var out: *const abi.Runtime = undefined;
-    try rt.raw.runtime_create(rt.raw, &out).check();
-    return .{.raw = out};
-}
-
-pub fn destroy(rt: Rt) abi.Error!void {
-    try rt.raw.runtime_destroy(rt.raw).check();
 }

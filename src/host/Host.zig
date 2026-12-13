@@ -3,13 +3,16 @@ const keel = @import("keel");
 const abi = keel.abi;
 const load = @import("load.zig");
 const builder_ = @import("builder.zig");
+const runtime_ = @import("runtime.zig");
 
 const Host = @This();
-pub const Context = @import("Context.zig");
+pub const Thread = @import("Thread.zig");
 pub const build_options = @import("keel_host_options");
 
 const safety = std.debug.runtime_safety;
-const context_chunk = 64;
+const thread_chunk = 64;
+
+var instance: if(safety) ?*Host else void = if(safety) null else {};
 
 pub const Options = struct {
     max_servers: u16 = 1024,
@@ -83,18 +86,19 @@ server_ids: std.StringArrayHashMapUnmanaged(abi.ServerId),
 gpa: std.mem.Allocator,
 io: std.Io,
 mutex: std.Io.Mutex,
+tables: std.Io.RwLock,
 epoch: std.atomic.Value(u32),
 drained: std.atomic.Value(u32),
-patch_timeout: std.Io.Duration,
 
 init_order: []abi.ServerId,
 init_count: u16,
 
-main: *Context,
-free_contexts: ?*Context,
-context_chunks: std.ArrayList([]Context),
+runtime: abi.Runtime,
+main: *Thread,
+free_threads: ?*Thread,
+thread_chunks: std.ArrayList([]Thread),
 scratch_size: u64,
-live_contexts: if(safety) u32 else void,
+live_threads: if(safety) u32 else void,
 
 state: State,
 builder: abi.Builder,
@@ -113,6 +117,7 @@ arena: std.heap.ArenaAllocator,
 // ################################################################################ //
 
 pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
+    if(safety) std.debug.assert(instance == null and Thread.local.current == null);
     const actions = try gpa.alloc(ActionHot, options.max_actions);
     errdefer gpa.free(actions);
     const servers = try gpa.alloc(ServerHot, options.max_servers);
@@ -134,16 +139,17 @@ pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !
         .gpa = gpa,
         .io = io,
         .mutex = .init,
+        .tables = .init,
         .epoch = .init(0),
         .drained = .init(0),
-        .patch_timeout = .fromNanoseconds(0),
         .init_order = init_order,
         .init_count = 0,
+        .runtime = runtime_.template,
         .main = undefined,
-        .free_contexts = null,
-        .context_chunks = .empty,
+        .free_threads = null,
+        .thread_chunks = .empty,
         .scratch_size = options.scratch_size,
-        .live_contexts = if(safety) 0 else {},
+        .live_threads = if(safety) 0 else {},
         .state = .building,
         .builder = builder_.template,
         .libraries = .empty,
@@ -156,17 +162,11 @@ pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !
         .arena = .init(gpa),
     };
     host.builder.ctx = host;
+    host.runtime.host = host;
 
-    errdefer {
-        for (host.context_chunks.items) |chunk| gpa.free(chunk);
-        host.context_chunks.deinit(gpa);
-    }
-    const main = try host.acquireContext();
-    const scratch = try gpa.alloc(u8, options.scratch_size);
-    errdefer gpa.free(scratch);
-    main.init(host, scratch, try gpa.alloc(u16, options.max_servers));
-    if(safety) main.owner = .init(std.Thread.getCurrentId());
-    host.main = main;
+    errdefer host.freeThreads();
+    host.main = try host.startThread();
+    if(safety) instance = host;
 }
 
 pub fn deinit(host: *Host) void {
@@ -183,14 +183,9 @@ pub fn deinit(host: *Host) void {
     host.action_cold.deinit(host.gpa);
     host.server_ids.deinit(host.gpa);
 
-    for (host.context_chunks.items) |chunk| {
-        for (chunk) |*c| {
-            if(c.scratch_ptr.len != 0) host.gpa.free(c.scratch_ptr);
-            if(c.holds.len != 0) host.gpa.free(c.holds);
-        }
-        host.gpa.free(chunk);
-    }
-    host.context_chunks.deinit(host.gpa);
+    host.exitThread(host.main);
+    host.freeThreads();
+    if(safety) instance = null;
 
     host.gpa.free(host.init_order);
     host.gpa.free(host.guards);
@@ -211,44 +206,52 @@ pub fn deinit(host: *Host) void {
 
 pub fn build(host: *Host, dir_path: []const u8) !void {
     std.debug.assert(host.state == .building);
-    host.main.last_error_len = 0;
-    try load.load(host, dir_path);
+    if(safety) std.debug.assert(Thread.local.current == host.main);
+    Thread.clearError();
+    try load.load(host, dir_path, .zero);
 }
 
 pub fn start(host: *Host) keel.Runtime {
     std.debug.assert(host.state == .building);
     host.state = .running;
-    return .{.raw = &host.main.runtime};
+    return .{.raw = &host.runtime};
 }
 
 pub fn patch(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void {
     if(comptime !build_options.hot_reload) @compileError("keel: Host.patch needs -Dhot-reload=true");
     std.debug.assert(host.state == .running);
-    if(safety) {
-        const owner = host.main.owner.load(.monotonic);
-        std.debug.assert(owner == 0 or owner == std.Thread.getCurrentId());
-        std.debug.assert(host.main.depth.raw == 0);
-    }
-    host.main.last_error_len = 0;
-    host.patch_timeout = timeout;
-    try load.load(host, dir_path);
+    if(safety) std.debug.assert(Thread.local.current == host.main and host.main.non_pinned == 0);
+    Thread.clearError();
+    try load.load(host, dir_path, timeout);
+}
+
+pub fn fromRt(rt: ?*const abi.Runtime) abi.Error!*Host {
+    const r = rt orelse return if(safety) error.InvalidArg else unreachable;
+    const h = r.host orelse return if(safety) error.InvalidArg else unreachable;
+    const host: *Host = @ptrCast(@alignCast(h));
+    if(safety and r != &host.runtime) return error.InvalidArg;
+    return host;
 }
 
 
 // ################################################################################ //
-// # GATE                                                                         # //
+// # RELOAD                                                                       # //
 // ################################################################################ //
 
-pub fn closeGate(host: *Host) abi.Error!void {
+pub fn closeGate(host: *Host, timeout: std.Io.Duration) abi.Error!void {
     if(comptime !build_options.thread_safe) return;
     _ = host.epoch.fetchAdd(1, .seq_cst);
-    const deadline: std.Io.Clock.Timestamp = .fromNow(host.io, .{.raw = host.patch_timeout, .clock = .awake});
+    const deadline: std.Io.Clock.Timestamp = .fromNow(host.io, .{.raw = timeout, .clock = .awake});
     while(true) {
         const seen = host.drained.load(.seq_cst);
-        if(host.othersIdle()) return;
+        if(host.othersParked()) {
+            host.tables.lockUncancelable(host.io);
+            if(host.othersParked()) return;
+            host.tables.unlock(host.io);
+        }
         const now: std.Io.Clock.Timestamp = .now(host.io, .awake);
         if(now.compare(.gte, deadline)) {
-            host.openGate();
+            host.endReload();
             return error.Busy;
         }
         const recheck = now.addDuration(.{.raw = .fromMilliseconds(1), .clock = .awake});
@@ -259,6 +262,11 @@ pub fn closeGate(host: *Host) abi.Error!void {
 
 pub fn openGate(host: *Host) void {
     if(comptime !build_options.thread_safe) return;
+    host.tables.unlock(host.io);
+    host.endReload();
+}
+
+fn endReload(host: *Host) void {
     _ = host.epoch.fetchAdd(1, .seq_cst);
     host.io.futexWake(u32, &host.epoch.raw, std.math.maxInt(u32));
 }
@@ -268,15 +276,30 @@ pub fn drain(host: *Host) void {
     host.io.futexWake(u32, &host.drained.raw, 1);
 }
 
-pub fn othersIdle(host: *Host) bool {
+pub fn waitReload(host: *Host, epoch: u32) void {
+    while(host.epoch.load(.seq_cst) == epoch) host.io.futexWaitUncancelable(u32, &host.epoch.raw, epoch);
+}
+
+fn othersParked(host: *Host) bool {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
-    for (host.context_chunks.items) |chunk| {
-        for (chunk) |*c| {
-            if(c != host.main and c.depth.load(.seq_cst) != 0 and !c.parked.load(.seq_cst)) return false;
+    for (host.thread_chunks.items) |chunk| {
+        for (chunk) |*t| {
+            if(t.started and t != host.main and !t.parked.load(.seq_cst)) return false;
         }
     }
     return true;
+}
+
+pub fn readTables(host: *Host) bool {
+    if(comptime !build_options.thread_safe or !build_options.hot_reload) return false;
+    if(Thread.local.current != null or Thread.local.patching) return false;
+    host.tables.lockSharedUncancelable(host.io);
+    return true;
+}
+
+pub fn doneTables(host: *Host, locked: bool) void {
+    if(locked) host.tables.unlockShared(host.io);
 }
 
 
@@ -288,12 +311,10 @@ pub fn deinitServers(host: *Host) void {
     if(safety) {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        std.debug.assert(host.live_contexts == 0);
-        const owner = host.main.owner.load(.monotonic);
-        std.debug.assert(owner == 0 or owner == std.Thread.getCurrentId());
+        std.debug.assert(host.live_threads == 1 and Thread.local.current == host.main);
     }
 
-    const rt = &host.main.runtime;
+    const rt = &host.runtime;
     while(host.init_count > 0) {
         host.init_count -= 1;
         const sid = @intFromEnum(host.init_order[host.init_count]);
@@ -364,39 +385,81 @@ pub fn markAlive(host: *Host, server: abi.ServerId) void {
 }
 
 
-// ################################################################################ //
-// # CONTEXT POOL                                                                 # //
-// ################################################################################ //
-
-pub fn acquireContext(host: *Host) abi.Error!*Context {
-    if(host.free_contexts) |c| {
-        host.free_contexts = c.next_free;
-        return c;
-    }
-
-    const chunk = try host.gpa.alloc(Context, context_chunk);
-    errdefer host.gpa.free(chunk);
-    try host.context_chunks.append(host.gpa, chunk);
-
-    for (chunk) |*c| {
-        c.scratch_ptr = &.{};
-        c.holds = &.{};
-        c.alive = false;
-        c.depth = .init(0);
-    }
-    for (chunk[1..]) |*c| {
-        c.next_free = host.free_contexts;
-        host.free_contexts = c;
-    }
-    return &chunk[0];
+pub fn validServer(host: *Host, server: abi.ServerId) bool {
+    return @intFromEnum(server) < host.server_count;
+}
+pub fn validAction(host: *Host, action: abi.ActionId) bool {
+    return @intFromEnum(action.server) < host.server_count and @intFromEnum(action.action) < host.action_count;
 }
 
-pub fn releaseContext(host: *Host, ctx: *Context) void {
-    ctx.alive = false;
-    ctx.scratch_cur = 0;
-    ctx.depth.store(0, .seq_cst);
-    ctx.parked.store(false, .seq_cst);
-    if(safety) return;
-    ctx.next_free = host.free_contexts;
-    host.free_contexts = ctx;
+pub inline fn getServer(host: *Host, server: abi.ServerId) *ServerHot {
+    return &host.servers[@intFromEnum(server)];
+}
+pub inline fn getAction(host: *Host, action: abi.ActionId) *ActionHot {
+    return &host.actions[@intFromEnum(action.action)];
+}
+pub inline fn getServerCold(host: *Host, server: abi.ServerId) *ServerCold {
+    return &host.server_cold.items[@intFromEnum(server)];
+}
+pub inline fn getActionCold(host: *Host, action: abi.ActionId) *ActionCold {
+    return &host.action_cold.items[@intFromEnum(action.action)];
+}
+
+
+// ################################################################################ //
+// # THREAD POOL                                                                  # //
+// ################################################################################ //
+
+pub fn startThread(host: *Host) abi.Error!*Thread {
+    const locked = host.readTables();
+    defer host.doneTables(locked);
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+
+    const t = host.free_threads orelse try host.growThreads();
+    if(t.scratch.len == 0) t.scratch = try host.gpa.alloc(u8, host.scratch_size);
+    if(t.holds.len == 0) {
+        t.holds = try host.gpa.alloc(u16, host.guards.len);
+        @memset(t.holds, 0);
+    }
+    host.free_threads = t.next_free;
+    t.init(host);
+    if(safety) host.live_threads += 1;
+    Thread.local.current = t;
+    return t;
+}
+
+pub fn exitThread(host: *Host, t: *Thread) void {
+    Thread.local.current = null;
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+
+    t.started = false;
+    t.parked.store(false, .seq_cst);
+    t.next_free = host.free_threads;
+    host.free_threads = t;
+    if(safety) host.live_threads -= 1;
+}
+
+fn growThreads(host: *Host) abi.Error!*Thread {
+    const chunk = try host.gpa.alloc(Thread, thread_chunk);
+    errdefer host.gpa.free(chunk);
+    try host.thread_chunks.append(host.gpa, chunk);
+
+    for (chunk) |*t| {
+        t.* = .{.host = host, .scratch = &.{}, .scratch_cur = 0, .holds = &.{}, .non_pinned = 0, .started = false, .parked = .init(false), .next_free = host.free_threads};
+        host.free_threads = t;
+    }
+    return host.free_threads.?;
+}
+
+fn freeThreads(host: *Host) void {
+    for (host.thread_chunks.items) |chunk| {
+        for (chunk) |*t| {
+            if(t.scratch.len != 0) host.gpa.free(t.scratch);
+            if(t.holds.len != 0) host.gpa.free(t.holds);
+        }
+        host.gpa.free(chunk);
+    }
+    host.thread_chunks.deinit(host.gpa);
 }

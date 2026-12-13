@@ -516,15 +516,21 @@ pub const ArgList = ConstSlice(Arg);
 // # RUNTIME && BUILDER                                                           # //
 // ################################################################################ //
 
-pub const RuntimeCreateFn = *const fn (rt: ?*const Runtime, out: ?**const Runtime) callconv(.c) Outcome;
-pub const RuntimeDestroyFn = *const fn (rt: ?*const Runtime) callconv(.c) Outcome;
-pub const ParkFn = *const fn (rt: ?*const Runtime) callconv(.c) Outcome;
-
 pub const FindServerFn = *const fn (rt: ?*const Runtime, name: Name, out: ?*ServerId) callconv(.c) Outcome;
 pub const FindActionFn = *const fn (rt: ?*const Runtime, server: ServerId, name: Name, out: ?*ActionId) callconv(.c) Outcome;
 
 pub const ServerInfoFn = *const fn (rt: ?*const Runtime, server: ServerId, state: ?*?*const Struct, version: ?*Version, flags: ?*ServerFlags, alive: ?*u8) callconv(.c) Outcome;
 pub const ActionInfoFn = *const fn (rt: ?*const Runtime, action: ActionId, arg: ?*?*const Struct, ret: ?*?*const Struct, flags: ?*ActionFlags) callconv(.c) Outcome;
+
+pub const AllocFn = *const fn (rt: ?*const Runtime, size: u64, @"align": u64, out: ?*?*anyopaque) callconv(.c) Outcome;
+pub const FreeFn = *const fn (rt: ?*const Runtime, ptr: ?*anyopaque, size: u64, @"align": u64) callconv(.c) void;
+
+pub const SetErrorFn = *const fn (rt: ?*const Runtime, message: Name) callconv(.c) void;
+pub const LastErrorFn = *const fn (rt: ?*const Runtime) callconv(.c) Name;
+
+pub const ThreadStartFn = *const fn (rt: ?*const Runtime) callconv(.c) Outcome;
+pub const ThreadExitFn = *const fn (rt: ?*const Runtime) callconv(.c) Outcome;
+pub const SafepointFn = *const fn (rt: ?*const Runtime, min_delay_ns: u64) callconv(.c) Outcome;
 
 pub const ServerWriteFn = *const fn (rt: ?*const Runtime, server: ServerId, state: StructHash, out: ?*?*anyopaque) callconv(.c) Outcome;
 pub const ServerReadFn = *const fn (rt: ?*const Runtime, server: ServerId, state: StructHash, out: ?*?*const anyopaque) callconv(.c) Outcome;
@@ -537,29 +543,26 @@ pub const CallLifecycleFn = *const fn (rt: ?*const Runtime, action: ActionId, ar
 pub const CallPtrFn = *const fn (rt: ?*const Runtime, action: ActionId, arg_hash: StructHash, arg: ?*const anyopaque, ret_hash: StructHash, ret: ?*anyopaque) callconv(.c) Outcome;
 pub const CallIrFn = *const fn (rt: ?*const Runtime, action: ActionId, args: ?*const ArgList, rets: ?*ArgList) callconv(.c) Outcome;
 
-pub const AllocFn = *const fn (rt: ?*const Runtime, size: u64, @"align": u64, out: ?*?*anyopaque) callconv(.c) Outcome;
-pub const FreeFn = *const fn (rt: ?*const Runtime, ptr: ?*anyopaque, size: u64, @"align": u64) callconv(.c) void;
 pub const ScratchPushFn = *const fn (rt: ?*const Runtime, size: u64, @"align": u64, out: ?*?*anyopaque) callconv(.c) Outcome;
 pub const ScratchMarkFn = *const fn (rt: ?*const Runtime) callconv(.c) u64;
 pub const ScratchRestoreFn = *const fn (rt: ?*const Runtime, mark: u64) callconv(.c) void;
 
-pub const SetErrorFn = *const fn (rt: ?*const Runtime, message: Name) callconv(.c) void;
-pub const LastErrorFn = *const fn (rt: ?*const Runtime) callconv(.c) Name;
-
 pub const Runtime = extern struct {
     abi: Version,
-    ctx: ?*anyopaque,
-
-    runtime_create: RuntimeCreateFn,
-    runtime_destroy: RuntimeDestroyFn,
-    park_enter: ParkFn,
-    park_leave: ParkFn,
+    host: ?*anyopaque,
 
     find_server: FindServerFn,
     find_action: FindActionFn,
-
     server_info: ServerInfoFn,
     action_info: ActionInfoFn,
+    alloc: AllocFn,
+    free: FreeFn,
+    set_error: SetErrorFn,
+    last_error: LastErrorFn,
+
+    thread_start: ThreadStartFn,
+    thread_exit: ThreadExitFn,
+    safepoint: SafepointFn,
 
     server_write: ServerWriteFn,
     server_read: ServerReadFn,
@@ -572,14 +575,9 @@ pub const Runtime = extern struct {
     call_ptr: CallPtrFn,
     call_ir: CallIrFn,
 
-    alloc: AllocFn,
-    free: FreeFn,
     scratch_push: ScratchPushFn,
     scratch_mark: ScratchMarkFn,
     scratch_restore: ScratchRestoreFn,
-
-    set_error: SetErrorFn,
-    last_error: LastErrorFn,
 };
 
 pub const RegisterServerFn = *const fn (b: ?*const Builder, m: ?*const ServerManifest) callconv(.c) Outcome;
@@ -605,7 +603,7 @@ comptime {
         .{ Struct, 48 },         .{ StructHash, 8 },        .{ Dependency, 24 },
         .{ ActionManifest, 56 }, .{ ServerManifest, 88 },   .{ PluginManifest, 48 },
         .{ Scalar, 24 },         .{ Arg, 32 },              .{ ArgList, 16 },
-        .{ Runtime, 208 },       .{ Builder, 24 },
+        .{ Runtime, 200 },       .{ Builder, 24 },
     };
     for (expect) |e| {
         if (@sizeOf(e[0]) != e[1])
