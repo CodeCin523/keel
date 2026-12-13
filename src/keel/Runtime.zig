@@ -253,6 +253,31 @@ fn scratchAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: us
 
 
 // ################################################################################ //
+// # THREADS                                                                      # //
+// ################################################################################ //
+
+pub fn safepoint(rt: Rt, window: std.Io.Duration) abi.Error!void {
+    try rt.raw.safepoint(rt.raw, @intCast(@max(window.nanoseconds, 0))).check();
+}
+
+pub fn enterRead(rt: Rt, sid: anytype) abi.Error!void {
+    try rt.raw.server_enter_read(rt.raw, serverId(sid)).check();
+}
+
+pub fn enterWrite(rt: Rt, sid: anytype) abi.Error!void {
+    try rt.raw.server_enter_write(rt.raw, serverId(sid)).check();
+}
+
+pub fn leave(rt: Rt, sid: anytype) abi.Error!void {
+    try rt.raw.server_leave(rt.raw, serverId(sid)).check();
+}
+
+fn serverId(sid: anytype) abi.ServerId {
+    return if(@TypeOf(sid) == abi.ServerId) sid else sid.id;
+}
+
+
+// ################################################################################ //
 // # ERRORS && RUNTIMES                                                           # //
 // ################################################################################ //
 

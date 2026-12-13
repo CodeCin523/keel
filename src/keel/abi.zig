@@ -14,7 +14,7 @@ pub const Version = packed struct(u32) {
     minor: u10,
     major: u10,
 
-    pub const abi: Version = .init(0,4,0);
+    pub const abi: Version = .init(0,5,0);
 
     pub fn init(major: u10, minor: u10, patch: u12) Version {
         return .{.major = major, .minor = minor, .patch = patch};
@@ -309,8 +309,9 @@ pub const ActionFlags = packed struct(u32) {
 pub const ServerFlags = packed struct(u32) {
     pinned: bool = false,
     no_lifecycle: bool = false,
+    self_sync: bool = false,
     /// Bits the ABI does not define. Must be zero; kept so they can be detected.
-    _reserved: u30 = 0,
+    _reserved: u29 = 0,
 
     pub fn hasUnknown(f: ServerFlags) bool {
         return f._reserved != 0;
@@ -417,7 +418,7 @@ pub const StructHash = enum(u64) {
 // ################################################################################ //
 
 pub const ServerDeinitFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime) callconv(.c) void;
-pub const ServerPatchFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime) callconv(.c) void;
+pub const ServerPatchFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime) callconv(.c) Outcome;
 pub const ActionFn = *const fn (state: ?*anyopaque, rt: ?*const Runtime, arg: ?*const anyopaque, ret: ?*anyopaque) callconv(.c) Outcome;
 
 pub const Dependency = extern struct {
@@ -517,6 +518,7 @@ pub const ArgList = ConstSlice(Arg);
 
 pub const RuntimeCreateFn = *const fn (rt: ?*const Runtime, out: ?**const Runtime) callconv(.c) Outcome;
 pub const RuntimeDestroyFn = *const fn (rt: ?*const Runtime) callconv(.c) Outcome;
+pub const SafepointFn = *const fn (rt: ?*const Runtime, window_ns: u64) callconv(.c) Outcome;
 
 pub const FindServerFn = *const fn (rt: ?*const Runtime, name: Name, out: ?*ServerId) callconv(.c) Outcome;
 pub const FindActionFn = *const fn (rt: ?*const Runtime, server: ServerId, name: Name, out: ?*ActionId) callconv(.c) Outcome;
@@ -527,6 +529,9 @@ pub const ActionInfoFn = *const fn (rt: ?*const Runtime, action: ActionId, arg: 
 pub const ServerWriteFn = *const fn (rt: ?*const Runtime, server: ServerId, state: StructHash, out: ?*?*anyopaque) callconv(.c) Outcome;
 pub const ServerReadFn = *const fn (rt: ?*const Runtime, server: ServerId, state: StructHash, out: ?*?*const anyopaque) callconv(.c) Outcome;
 pub const ActionImplFn = *const fn (rt: ?*const Runtime, action: ActionId, arg_hash: StructHash, ret_hash: StructHash, out: ?*?ActionFn) callconv(.c) Outcome;
+
+pub const ServerEnterFn = *const fn (rt: ?*const Runtime, server: ServerId) callconv(.c) Outcome;
+pub const ServerLeaveFn = *const fn (rt: ?*const Runtime, server: ServerId) callconv(.c) Outcome;
 
 pub const CallLifecycleFn = *const fn (rt: ?*const Runtime, action: ActionId, arg_hash: StructHash, arg: ?*const anyopaque, ret_hash: StructHash, ret: ?*anyopaque) callconv(.c) Outcome;
 pub const CallPtrFn = *const fn (rt: ?*const Runtime, action: ActionId, arg_hash: StructHash, arg: ?*const anyopaque, ret_hash: StructHash, ret: ?*anyopaque) callconv(.c) Outcome;
@@ -547,6 +552,7 @@ pub const Runtime = extern struct {
 
     runtime_create: RuntimeCreateFn,
     runtime_destroy: RuntimeDestroyFn,
+    safepoint: SafepointFn,
 
     find_server: FindServerFn,
     find_action: FindActionFn,
@@ -557,6 +563,9 @@ pub const Runtime = extern struct {
     server_write: ServerWriteFn,
     server_read: ServerReadFn,
     action_impl: ActionImplFn,
+    server_enter_read: ServerEnterFn,
+    server_enter_write: ServerEnterFn,
+    server_leave: ServerLeaveFn,
 
     call_lifecycle: CallLifecycleFn,
     call_ptr: CallPtrFn,
@@ -595,7 +604,7 @@ comptime {
         .{ Struct, 48 },         .{ StructHash, 8 },        .{ Dependency, 24 },
         .{ ActionManifest, 56 }, .{ ServerManifest, 88 },   .{ PluginManifest, 48 },
         .{ Scalar, 24 },         .{ Arg, 32 },              .{ ArgList, 16 },
-        .{ Runtime, 168 },       .{ Builder, 24 },
+        .{ Runtime, 200 },       .{ Builder, 24 },
     };
     for (expect) |e| {
         if (@sizeOf(e[0]) != e[1])

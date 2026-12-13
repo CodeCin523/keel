@@ -33,8 +33,8 @@ pub fn Decls(comptime S: type) type {
         pub const actions = if(@hasDecl(S, names.actions)) actionsOf(S) else .{};
         pub const errors = if(@hasDecl(S, names.errors)) @field(S, names.errors) else .{};
         pub const dependencies = if(@hasDecl(S, names.dependencies)) dependenciesOf(S) else .{};
-        pub const deinit = if(@hasDecl(S, names.deinit)) hook(S, @field(S, names.deinit), names.deinit) else null;
-        pub const patch = if(@hasDecl(S, names.patch)) hook(S, @field(S, names.patch), names.patch) else null;
+        pub const deinit = if(@hasDecl(S, names.deinit)) hook(S, @field(S, names.deinit), names.deinit, false) else null;
+        pub const patch = if(@hasDecl(S, names.patch)) hook(S, @field(S, names.patch), names.patch, true) else null;
     };
 }
 
@@ -87,12 +87,15 @@ fn dependency(comptime d: anytype) abi.Dependency {
     return .{.name = .from(d[0]), .want = d[1]};
 }
 
-fn hook(comptime S: type, comptime f: anytype, comptime name: []const u8) @TypeOf(f) {
-    const bad = "keel: `" ++ @typeName(S) ++ "." ++ name ++ "` must be `fn(*" ++ @typeName(S) ++ ") void` or `fn(*" ++ @typeName(S) ++ ", keel.Runtime) void`";
+fn hook(comptime S: type, comptime f: anytype, comptime name: []const u8, comptime can_fail: bool) @TypeOf(f) {
+    const ret = if(can_fail) "!void" else " void";
+    const bad = "keel: `" ++ @typeName(S) ++ "." ++ name ++ "` must be `fn(*" ++ @typeName(S) ++ ")" ++ ret ++ "` or `fn(*" ++ @typeName(S) ++ ", keel.Runtime)" ++ ret ++ "`";
     const F = @TypeOf(f);
     if(@typeInfo(F) != .@"fn") @compileError(bad);
     const info = @typeInfo(F).@"fn";
-    if(info.return_type != void or info.param_types.len == 0 or info.param_types.len > 2) @compileError(bad);
+    const R = info.return_type.?;
+    const returns_void = R == void or (can_fail and @typeInfo(R) == .error_union and @typeInfo(R).error_union.payload == void);
+    if(!returns_void or info.param_types.len == 0 or info.param_types.len > 2) @compileError(bad);
     if(info.param_types[0] != *S) @compileError(bad);
     if(info.param_types.len == 2 and info.param_types[1] != Runtime) @compileError(bad);
     return f;
@@ -154,8 +157,8 @@ pub fn Server(comptime S: type) type {
             .flags = D.flags,
             .state = &state.desc,
             .state_default = &state.default,
-            .deinit = if(@TypeOf(D.deinit) == @TypeOf(null)) null else &Hook(S, D.deinit).shim,
-            .patch = if(@TypeOf(D.patch) == @TypeOf(null)) null else &Hook(S, D.patch).shim,
+            .deinit = if(@TypeOf(D.deinit) == @TypeOf(null)) null else &DeinitHook(S, D.deinit).shim,
+            .patch = if(@TypeOf(D.patch) == @TypeOf(null)) null else &PatchHook(S, D.patch).shim,
             .actions = .from(&actions),
             .dependencies = .from(&dependencies),
         };
@@ -163,13 +166,27 @@ pub fn Server(comptime S: type) type {
 }
 
 
-fn Hook(comptime S: type, comptime f: anytype) type {
+fn DeinitHook(comptime S: type, comptime f: anytype) type {
     return struct {
         var empty: S = .{};
 
         pub fn shim(state: ?*anyopaque, raw: ?*const abi.Runtime) callconv(.c) void {
             const self: *S = if(@sizeOf(S) == 0) &empty else @ptrCast(@alignCast(state.?));
             if(comptime @typeInfo(@TypeOf(f)).@"fn".param_types.len == 2) @call(.always_inline, f, .{self, Runtime{.raw = raw.?}}) else @call(.always_inline, f, .{self});
+        }
+    };
+}
+
+fn PatchHook(comptime S: type, comptime f: anytype) type {
+    return struct {
+        var empty: S = .{};
+
+        pub fn shim(state: ?*anyopaque, raw: ?*const abi.Runtime) callconv(.c) abi.Outcome {
+            const self: *S = if(@sizeOf(S) == 0) &empty else @ptrCast(@alignCast(state.?));
+            const rt: Runtime = .{.raw = raw.?};
+            const result = if(comptime @typeInfo(@TypeOf(f)).@"fn".param_types.len == 2) @call(.always_inline, f, .{self, rt}) else @call(.always_inline, f, .{self});
+            if(@typeInfo(@TypeOf(result)) == .error_union) result catch |e| return errors_.fail(S, rt, e);
+            return .ok;
         }
     };
 }
