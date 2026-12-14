@@ -23,6 +23,7 @@ scratch: []u8,
 scratch_cur: u64,
 holds: []u16,
 non_pinned: u32,
+locks: u32,
 started: bool,
 parked: std.atomic.Value(bool),
 next_free: ?*Thread,
@@ -33,6 +34,7 @@ pub fn init(t: *Thread, host: *Host) void {
     t.host = host;
     t.scratch_cur = 0;
     t.non_pinned = 0;
+    t.locks = 0;
     t.started = true;
     t.parked = .init(false);
     t.next_free = null;
@@ -68,6 +70,7 @@ pub inline fn enterServer(t: *Thread, server: abi.ServerId, write: bool) Entered
         if(!guard.self_sync) {
             const got = if(write) guard.lock.tryLock(t.host.io) else guard.lock.tryLockShared(t.host.io);
             if(!got and t.waitLock(&guard.lock, write)) entered = .reloaded;
+            t.locks += 1;
         }
         t.holds[i] = if(write) hold_write | 1 else 1;
     }
@@ -77,16 +80,23 @@ pub inline fn enterServer(t: *Thread, server: abi.ServerId, write: bool) Entered
 
 fn waitLock(t: *Thread, lock: *std.Io.RwLock, write: bool) bool {
     const host = t.host;
-    if(!options.hot_reload or t.non_pinned != 0) {
+    if(!options.hot_reload or t.non_pinned != 0 or t.locks != 0) {
         if(write) lock.lockUncancelable(host.io) else lock.lockSharedUncancelable(host.io);
         return false;
     }
-    const epoch = host.epoch.load(.seq_cst);
     t.parked.store(true, .seq_cst);
-    if(epoch & 1 != 0) host.drain();
-    if(write) lock.lockUncancelable(host.io) else lock.lockSharedUncancelable(host.io);
-    t.unpark();
-    return host.epoch.load(.seq_cst) != epoch;
+    const start = host.epoch.load(.seq_cst);
+    if(start & 1 != 0) host.drain();
+    while(true) {
+        if(write) lock.lockUncancelable(host.io) else lock.lockSharedUncancelable(host.io);
+        t.parked.store(false, .seq_cst);
+        const epoch = host.epoch.load(.seq_cst);
+        if(epoch & 1 == 0) return epoch != start;
+        if(write) lock.unlock(host.io) else lock.unlockShared(host.io);
+        t.parked.store(true, .seq_cst);
+        host.drain();
+        host.waitReload(epoch);
+    }
 }
 
 pub fn unpark(t: *Thread) void {
@@ -113,14 +123,16 @@ pub inline fn leaveServer(t: *Thread, server: abi.ServerId) void {
     }
     t.holds[i] = 0;
     if(guard.self_sync) return;
+    t.locks -= 1;
     if(h & hold_write != 0) guard.lock.unlock(t.host.io) else guard.lock.unlockShared(t.host.io);
 }
 
 pub inline fn push(t: *Thread, size: u64, alignment: u64) ?[*]u8 {
     if(safety and !validAlign(alignment)) return null;
     const base = @intFromPtr(t.scratch.ptr);
-    const offset = std.mem.alignForward(u64, base + t.scratch_cur, alignment) - base;
-    if(offset + size > t.scratch.len) return null;
+    const end = std.math.add(u64, base + t.scratch_cur, alignment - 1) catch return null;
+    const offset = (end & ~(alignment - 1)) - base;
+    if(offset > t.scratch.len or size > t.scratch.len - offset) return null;
     t.scratch_cur = offset + size;
     return t.scratch.ptr + offset;
 }

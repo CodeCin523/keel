@@ -30,6 +30,7 @@ pub const ActionHot = extern struct {
     arg_hash: abi.StructHash,
     ret_hash: abi.StructHash,
     flags: abi.ActionFlags,
+    server: abi.ServerId,
 };
 
 pub const Guard = struct {
@@ -109,6 +110,7 @@ retired: std.ArrayList(Retired),
 current_candidate: u16,
 staging: ?*std.ArrayList(load.Staged),
 copies: u32,
+copy_dir: [22]u8,
 arena: std.heap.ArenaAllocator,
 
 
@@ -159,10 +161,14 @@ pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !
         .current_candidate = 0,
         .staging = null,
         .copies = 0,
+        .copy_dir = undefined,
         .arena = .init(gpa),
     };
     host.builder.ctx = host;
     host.runtime.host = host;
+    var tag: [8]u8 = undefined;
+    io.random(&tag);
+    _ = std.fmt.bufPrint(&host.copy_dir, ".keel/{x:0>16}", .{std.mem.readInt(u64, &tag, .little)}) catch unreachable;
 
     errdefer host.freeThreads();
     host.main = try host.startThread();
@@ -197,7 +203,8 @@ pub fn deinit(host: *Host) void {
     for (host.patch_dirs.items) |path| {
         var dir = std.Io.Dir.cwd().openDir(host.io, path, .{}) catch continue;
         defer dir.close(host.io);
-        dir.deleteTree(host.io, ".keel") catch {};
+        dir.deleteTree(host.io, &host.copy_dir) catch {};
+        dir.deleteDir(host.io, ".keel") catch {};
     }
     host.patch_dirs.deinit(host.gpa);
     host.arena.deinit();
@@ -220,7 +227,7 @@ pub fn start(host: *Host) keel.Runtime {
 pub fn patch(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void {
     if(comptime !build_options.hot_reload) @compileError("keel: Host.patch needs -Dhot-reload=true");
     std.debug.assert(host.state == .running);
-    if(safety) std.debug.assert(Thread.local.current == host.main and host.main.non_pinned == 0);
+    if(safety) std.debug.assert(Thread.local.current == host.main and host.main.non_pinned == 0 and host.main.locks == 0);
     Thread.clearError();
     try load.load(host, dir_path, timeout);
 }
@@ -316,12 +323,31 @@ pub fn deinitServers(host: *Host) void {
 
     const rt = &host.runtime;
     while(host.init_count > 0) {
+        const alive = host.init_order[0..host.init_count];
+        const next = lastUnneeded(host.server_cold.items, alive);
+        const sid = @intFromEnum(alive[next]);
+        std.mem.copyForwards(abi.ServerId, alive[next..alive.len - 1], alive[next + 1..]);
         host.init_count -= 1;
-        const sid = @intFromEnum(host.init_order[host.init_count]);
         const cold = &host.server_cold.items[sid];
         cold.alive.store(false, .release);
         if(cold.manifest.deinit) |d| d(host.servers[sid].state, rt);
     }
+}
+
+fn lastUnneeded(cold: []const ServerCold, alive: []const abi.ServerId) usize {
+    var i = alive.len;
+    next: while(i > 0) {
+        i -= 1;
+        const name = cold[@intFromEnum(alive[i])].manifest.name;
+        for (alive) |other| {
+            if(other == alive[i]) continue;
+            for (cold[@intFromEnum(other)].manifest.dependencies.items()) |dep| {
+                if(dep.name.eql(name)) continue :next;
+            }
+        }
+        return i;
+    }
+    return alive.len - 1;
 }
 
 pub fn prepareServer(host: *Host, m: *const abi.ServerManifest) std.mem.Allocator.Error!Prepared {
@@ -353,7 +379,7 @@ pub fn commitServer(host: *Host, m: abi.ServerManifest, prepared: Prepared, plug
 
 pub fn addAction(host: *Host, ids: *std.StringArrayHashMapUnmanaged(abi.ActionId), sid: abi.ServerId, a: *const abi.ActionManifest) void {
     ids.putAssumeCapacity(a.name.slice(), .{.server = sid, .action = @enumFromInt(host.action_count)});
-    host.actions[host.action_count] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret), .flags = a.flags};
+    host.actions[host.action_count] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret), .flags = a.flags, .server = sid};
     host.action_cold.appendAssumeCapacity(.{.manifest = a.*});
     host.action_count += 1;
 }
@@ -389,7 +415,7 @@ pub fn validServer(host: *Host, server: abi.ServerId) bool {
     return @intFromEnum(server) < host.server_count;
 }
 pub fn validAction(host: *Host, action: abi.ActionId) bool {
-    return @intFromEnum(action.server) < host.server_count and @intFromEnum(action.action) < host.action_count;
+    return @intFromEnum(action.action) < host.action_count and host.actions[@intFromEnum(action.action)].server == action.server;
 }
 
 pub inline fn getServer(host: *Host, server: abi.ServerId) *ServerHot {
@@ -447,7 +473,7 @@ fn growThreads(host: *Host) abi.Error!*Thread {
     try host.thread_chunks.append(host.gpa, chunk);
 
     for (chunk) |*t| {
-        t.* = .{.host = host, .scratch = &.{}, .scratch_cur = 0, .holds = &.{}, .non_pinned = 0, .started = false, .parked = .init(false), .next_free = host.free_threads};
+        t.* = .{.host = host, .scratch = &.{}, .scratch_cur = 0, .holds = &.{}, .non_pinned = 0, .locks = 0, .started = false, .parked = .init(false), .next_free = host.free_threads};
         host.free_threads = t;
     }
     return host.free_threads.?;
@@ -462,4 +488,48 @@ fn freeThreads(host: *Host) void {
         host.gpa.free(chunk);
     }
     host.thread_chunks.deinit(host.gpa);
+}
+
+
+// ################################################################################ //
+// # TESTS                                                                        # //
+// ################################################################################ //
+
+const testing = std.testing;
+
+fn testServer(comptime name: []const u8, dependencies: []const abi.Dependency) ServerCold {
+    return .{.manifest = .{
+        .name = .from(name),
+        .version = .init(0, 1, 0),
+        .flags = .{},
+        .state = null,
+        .state_default = null,
+        .deinit = null,
+        .patch = null,
+        .actions = .empty,
+        .dependencies = .from(dependencies),
+    }, .action_ids = .empty, .alive = .init(true), .plugin = 0};
+}
+
+test "deinit order follows dependencies" {
+    const on_n = [_]abi.Dependency{.{.name = .from("n"), .want = .init(0, 1, 0)}};
+    const on_s = [_]abi.Dependency{.{.name = .from("s"), .want = .init(0, 1, 0)}};
+    const on_p = [_]abi.Dependency{.{.name = .from("p"), .want = .init(0, 1, 0)}};
+    const on_q = [_]abi.Dependency{.{.name = .from("q"), .want = .init(0, 1, 0)}};
+    const cold = [_]ServerCold{
+        testServer("a", &.{}), testServer("s", &on_n), testServer("n", &.{}), testServer("x", &on_s),
+        testServer("p", &on_q), testServer("q", &on_p),
+    };
+    const id = struct {
+        fn of(i: u16) abi.ServerId {
+            return @enumFromInt(i);
+        }
+    }.of;
+
+    try testing.expectEqual(@as(usize, 1), lastUnneeded(&cold, &.{id(0), id(1), id(2)}));
+    try testing.expectEqual(@as(usize, 1), lastUnneeded(&cold, &.{id(0), id(2)}));
+    try testing.expectEqual(@as(usize, 1), lastUnneeded(&cold, &.{id(0), id(3), id(1), id(2)}));
+    try testing.expectEqual(@as(usize, 1), lastUnneeded(&cold, &.{id(2), id(0)}));
+    try testing.expectEqual(@as(usize, 0), lastUnneeded(&cold, &.{id(0), id(4), id(5)}));
+    try testing.expectEqual(@as(usize, 1), lastUnneeded(&cold, &.{id(4), id(5)}));
 }

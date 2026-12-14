@@ -1,5 +1,5 @@
 const keel = @import("keel");
-const Forwarder = @import("Forwarder.zig");
+const Forwarder = @import("forwarder");
 
 comptime {
     keel.exportPlugin(.{

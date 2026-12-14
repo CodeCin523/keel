@@ -75,6 +75,10 @@ fn alloc(rt: ?*const abi.Runtime, size: u64, alignment: u64, out: ?*?*anyopaque)
         if(out == null or !validAlign(alignment)) return .invalid_arg;
     }
 
+    if(size == 0) {
+        out.?.* = null;
+        return .ok;
+    }
     out.?.* = host.gpa.rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse return .out_of_memory;
     return .ok;
 }
@@ -84,6 +88,7 @@ fn free(rt: ?*const abi.Runtime, ptr: ?*anyopaque, size: u64, alignment: u64) ca
         if(!validAlign(alignment)) return;
     }
     const p = ptr orelse return;
+    if(size == 0) return;
 
     host.gpa.rawFree(@as([*]u8, @ptrCast(p))[0..size], .fromByteUnits(alignment), @returnAddress());
 }
@@ -128,7 +133,7 @@ fn threadExit(rt: ?*const abi.Runtime) callconv(.c) abi.Outcome {
 fn safepoint(rt: ?*const abi.Runtime, min_delay_ns: u64) callconv(.c) abi.Outcome {
     const t = Thread.fromRt(rt) catch |e| return .fromError(e);
     if(safety) {
-        if(t.non_pinned != 0) return .bad_state;
+        if(t.non_pinned != 0 or t.locks != 0) return .bad_state;
     }
     const host = t.host;
     const delay: std.Io.Duration = .fromNanoseconds(min_delay_ns);
@@ -178,8 +183,8 @@ fn actionImpl(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.Struc
     if(safety) {
         if(out == null or !t.host.validAction(action)) return .invalid_arg;
     }
-    if(!t.host.getServerCold(action.server).manifest.flags.pinned) return .denied;
     const hot = t.host.getAction(action);
+    if(!t.host.getServerCold(hot.server).manifest.flags.pinned) return .denied;
     if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return .type_mismatch;
 
     out.?.* = hot.func;
@@ -304,17 +309,19 @@ fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgLi
     r.* = .empty;
     if(comptime !options.ir) return Thread.fail(.unsupported);
     const hot = host.getAction(action);
-    const cold = host.getActionCold(action);
     const top = t.mark();
     var ret: ?[*]u8 = null;
+    var ret_layout: ?*const abi.Struct = null;
     var arg: ?[*]u8 = null;
     var mark: u64 = top;
     while(true) {
+        const cold = host.getActionCold(action);
         if(cold.manifest.flags.lifecycle) return Thread.fail(.denied);
         if(cold.manifest.flags.main_thread and t != host.main) return Thread.fail(.wrong_thread);
 
         ret = null;
-        if(cold.manifest.ret) |s| ret = t.push(s.size, s.alignment) orelse return Thread.fail(.capacity);
+        ret_layout = cold.manifest.ret;
+        if(ret_layout) |s| ret = t.push(s.size, s.alignment) orelse return Thread.fail(.capacity);
         mark = t.mark();
 
         arg = null;
@@ -356,7 +363,7 @@ fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgLi
         return Thread.fail(outcome);
     }
 
-    if(cold.manifest.ret) |s| {
+    if(ret_layout) |s| {
         r.* = ir.encode(s, ret.?[0..s.size], t.scratchAllocator()) catch |e| {
             t.restore(top);
             return Thread.fail(.fromError(e));

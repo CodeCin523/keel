@@ -126,7 +126,12 @@ test "dynamic path" {
     gpa.free(buf);
     const tmp = try rt.scratchAllocator().alloc(u8, 32);
     try testing.expectEqual(@as(usize, 32), tmp.len);
+    try testing.expectError(error.Capacity, rt.push(std.math.maxInt(u64), 8));
+    try testing.expectError(error.Capacity, rt.push(16, 1 << 63));
     rt.restore(m);
+    var nothing: ?*anyopaque = undefined;
+    try testing.expectEqual(abi.Outcome.ok, rt.raw.alloc(rt.raw, 0, 8, &nothing));
+    try testing.expectEqual(@as(?*anyopaque, null), nothing);
 
     rt.setError("custom");
     try testing.expectEqualStrings("custom", rt.lastError());
@@ -158,10 +163,16 @@ test "direct calls on pinned servers" {
     try testing.expectEqual(@as(i64, -1), overflow.v);
     try testing.expectEqual(@as(u32, 4), (try rt.read(math)).calls);
 
+    const counter = try rt.server(Counter);
+    const add = (try rt.action(counter, .add)).id;
     if(std.debug.runtime_safety) {
-        const counter = try rt.server(Counter);
         try testing.expectError(error.Denied, rt.direct(try rt.action(counter, .add)));
+        const mixed: abi.ActionId = .{.server = counter.id, .action = (try rt.action(math, .double)).id.action};
+        try testing.expectEqual(abi.Outcome.invalid_arg, rt.raw.call_ptr(rt.raw, mixed, .none, null, .none, null));
     }
+    var impl: ?abi.ActionFn = null;
+    const disguised: abi.ActionId = .{.server = math.id, .action = add.action};
+    if(!std.debug.runtime_safety) try testing.expectEqual(abi.Outcome.denied, rt.raw.action_impl(rt.raw, disguised, .none, .none, &impl));
 }
 
 fn hasError(comptime T: type, comptime name: []const u8) bool {
@@ -265,12 +276,125 @@ test "refused reloads keep the old image" {
         try testing.expectError(r[1], host.patch(dir, .fromMilliseconds(1000)));
         try testing.expectEqualStrings("counter", rt.lastError());
     }
+
+    try replace(io, options.counter_v8_dir, tmp.dir, "counter" ++ lib);
+    try testing.expectError(error.Cycle, host.patch(dir, .fromMilliseconds(1000)));
+    try testing.expectEqualStrings("counter -> forwarder -> counter", rt.lastError());
+    try replace(io, options.plugins_dir, tmp.dir, "counter" ++ lib);
+
+    try replace(io, options.math_v2_dir, tmp.dir, "math" ++ lib);
+    try testing.expectError(error.Incompatible, host.patch(dir, .fromMilliseconds(1000)));
+    try testing.expectEqualStrings("math", rt.lastError());
+    try replace(io, options.plugins_dir, tmp.dir, "math" ++ lib);
+
     try testing.expectEqual(@as(i64, 16), (try rt.call(add, .{})).total);
     try testing.expectEqual(@as(u32, 0), (try rt.call(try rt.action(counter, .patches), .{})).patches);
 
     try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
     try host.patch(dir, .fromMilliseconds(1000));
     try testing.expectEqual(@as(i64, 18), (try rt.call(add, .{})).total);
+}
+
+test "libraries load from copies the host owns" {
+    if(comptime !Host.build_options.hot_reload) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(testing.allocator, &.{".zig-cache", "tmp", &tmp.sub_path});
+    defer testing.allocator.free(dir);
+    const lib = comptime @import("builtin").target.dynamicLibSuffix();
+
+    var plugins = try std.Io.Dir.cwd().openDir(io, options.plugins_dir, .{});
+    defer plugins.close(io);
+    inline for (.{"counter", "forwarder", "math"}) |name| {
+        try std.Io.Dir.copyFile(plugins, name ++ lib, tmp.dir, name ++ lib, io, .{});
+    }
+    try tmp.dir.createDirPath(io, ".keel");
+    try tmp.dir.writeFile(io, .{.sub_path = ".keel/foreign", .data = "not keel's"});
+
+    var host: Host = undefined;
+    try host.init(testing.allocator, io, .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    try host.build(dir);
+    var copies = try tmp.dir.openDir(io, &host.copy_dir, .{.iterate = true});
+    var it = copies.iterate();
+    var count: usize = 0;
+    while(try it.next(io)) |_| count += 1;
+    copies.close(io);
+    try testing.expectEqual(@as(usize, 3), count);
+    const copy_dir = host.copy_dir;
+    host.deinit();
+
+    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, &copy_dir, .{}));
+    var foreign: [16]u8 = undefined;
+    try testing.expectEqualStrings("not keel's", try tmp.dir.readFile(io, ".keel/foreign", &foreign));
+}
+
+test "a failing keel_patch undoes the whole batch" {
+    if(comptime !Host.build_options.hot_reload) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(testing.allocator, &.{".zig-cache", "tmp", &tmp.sub_path});
+    defer testing.allocator.free(dir);
+    const lib = comptime @import("builtin").target.dynamicLibSuffix();
+
+    var plugins = try std.Io.Dir.cwd().openDir(io, options.plugins_dir, .{});
+    defer plugins.close(io);
+    inline for (.{"counter", "forwarder", "math"}) |name| {
+        try std.Io.Dir.copyFile(plugins, name ++ lib, tmp.dir, name ++ lib, io, .{});
+    }
+
+    var host: Host = undefined;
+    try host.init(testing.allocator, io, .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer host.deinit();
+    try host.build(dir);
+    const rt = host.start();
+
+    const counter = try rt.server(Counter);
+    const add = try rt.action(counter, .add);
+    const patches = try rt.action(counter, .patches);
+    try rt.lifecycle(try rt.action(counter, .init), .{});
+    try rt.lifecycle(try rt.action(try rt.server(Forwarder), .init), .{});
+
+    const libraries = host.libraries.items.len;
+    try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
+    try replace(io, options.forwarder_v2_dir, tmp.dir, "forwarder" ++ lib);
+    try testing.expectError(error.User, host.patch(dir, .fromMilliseconds(1000)));
+    try testing.expectEqualStrings("Full", rt.lastError());
+    try testing.expectEqual(libraries + 2, host.libraries.items.len);
+    try testing.expectEqual(@as(u32, 0), (try rt.call(patches, .{})).patches);
+    try testing.expectEqual(@as(i64, 15), (try rt.call(add, .{.amount = 5})).total);
+
+    try replace(io, options.plugins_dir, tmp.dir, "forwarder" ++ lib);
+    try host.patch(dir, .fromMilliseconds(1000));
+    try testing.expectEqual(@as(u32, 1), (try rt.call(patches, .{})).patches);
+    try testing.expectEqual(@as(i64, 25), (try rt.call(add, .{.amount = 5})).total);
+}
+
+test "two plugins can't register the same server" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(testing.allocator, &.{".zig-cache", "tmp", &tmp.sub_path});
+    defer testing.allocator.free(dir);
+    const lib = comptime @import("builtin").target.dynamicLibSuffix();
+
+    var copycat = try std.Io.Dir.cwd().openDir(io, options.counter_v9_dir, .{});
+    defer copycat.close(io);
+    try std.Io.Dir.copyFile(copycat, "counter" ++ lib, tmp.dir, "copycat" ++ lib, io, .{});
+
+    var host: Host = undefined;
+    try host.init(testing.allocator, io, .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer host.deinit();
+    try host.build(options.plugins_dir);
+    try testing.expectError(error.Duplicate, host.build(dir));
+    try testing.expectEqualStrings("counter", Host.Thread.lastError());
 }
 
 test "lifecycle dependencies" {
@@ -305,6 +429,105 @@ test "threads" {
         try testing.expectError(error.BadState, rt.threadStart());
         try testing.expectError(error.BadState, rt.threadExit());
     }
+}
+
+const Crowd = struct {
+    rt: keel.Runtime,
+    io: std.Io,
+    host: *Host,
+    held: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    results: [3]?anyerror = @splat(error.Unexpected),
+};
+
+test "patch while threads wait on a server lock" {
+    if(comptime !Host.build_options.hot_reload or !Host.build_options.thread_safe) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(testing.allocator, &.{".zig-cache", "tmp", &tmp.sub_path});
+    defer testing.allocator.free(dir);
+    const lib = comptime @import("builtin").target.dynamicLibSuffix();
+
+    var plugins = try std.Io.Dir.cwd().openDir(io, options.plugins_dir, .{});
+    defer plugins.close(io);
+    inline for (.{"counter", "forwarder"}) |name| {
+        try std.Io.Dir.copyFile(plugins, name ++ lib, tmp.dir, name ++ lib, io, .{});
+    }
+
+    var host: Host = undefined;
+    try host.init(testing.allocator, io, .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer host.deinit();
+    try host.build(dir);
+    const rt = host.start();
+    try rt.lifecycle(try rt.action(try rt.server(Counter), .init), .{});
+    try std.Io.Dir.copyFile(plugins, "math" ++ lib, tmp.dir, "math" ++ lib, io, .{});
+
+    var crowd: Crowd = .{.rt = rt, .io = io, .host = &host};
+    var threads: [3]std.Thread = undefined;
+    threads[0] = try std.Thread.spawn(.{}, holder, .{&crowd});
+    while(!crowd.held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    threads[1] = try std.Thread.spawn(.{}, waiter, .{&crowd});
+    threads[2] = try std.Thread.spawn(.{}, relayer, .{&crowd});
+    try io.sleep(.fromMilliseconds(20), .awake);
+
+    try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
+    host.action_cold.shrinkAndFree(testing.allocator, host.action_cold.items.len);
+    const patched = host.patch(dir, .fromMilliseconds(2000));
+    crowd.done.store(true, .release);
+    for (threads) |th| th.join();
+    try patched;
+    for (crowd.results) |r| try testing.expectEqual(@as(?anyerror, null), r);
+    try testing.expectEqual(@as(u32, 1), (try rt.call(try rt.action(try rt.server(Counter), .patches), .{})).patches);
+}
+
+fn holder(c: *Crowd) void {
+    c.results[0] = holderErr(c);
+}
+fn holderErr(c: *Crowd) ?anyerror {
+    c.rt.threadStart() catch |e| return e;
+    const counter = c.rt.server(Counter) catch |e| return e;
+    c.rt.enterWrite(counter) catch |e| return e;
+    c.held.store(true, .release);
+    while(c.host.epoch.load(.seq_cst) & 1 == 0) c.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    c.io.sleep(.fromMilliseconds(20), .awake) catch {};
+    c.rt.leave(counter) catch |e| return e;
+    c.released.store(true, .release);
+    return settle(c);
+}
+
+fn waiter(c: *Crowd) void {
+    c.results[1] = waiterErr(c);
+}
+fn waiterErr(c: *Crowd) ?anyerror {
+    c.rt.threadStart() catch |e| return e;
+    const add = c.rt.action(c.rt.server(Counter) catch |e| return e, .add) catch |e| return e;
+    if(comptime Host.build_options.ir) {
+        const rets = c.rt.callIr(add.id, &.{}) catch |e| return e;
+        if(!std.mem.eql(u8, rets[0].path.slice(), "total")) return error.Unexpected;
+    } else _ = c.rt.call(add, .{}) catch |e| return e;
+    return settle(c);
+}
+
+fn relayer(c: *Crowd) void {
+    c.results[2] = relayerErr(c);
+}
+fn relayerErr(c: *Crowd) ?anyerror {
+    c.rt.threadStart() catch |e| return e;
+    const relay = c.rt.action(c.rt.server(Forwarder) catch |e| return e, .relay) catch |e| return e;
+    while(!c.released.load(.acquire)) c.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    c.io.sleep(.fromMilliseconds(20), .awake) catch {};
+    _ = c.rt.call(relay, .{}) catch |e| return e;
+    return settle(c);
+}
+
+fn settle(c: *Crowd) ?anyerror {
+    while(!c.done.load(.acquire)) c.rt.safepoint(1_000_000) catch |e| return e;
+    c.rt.threadExit() catch |e| return e;
+    return null;
 }
 
 fn work(rt: keel.Runtime, result: *?anyerror) void {

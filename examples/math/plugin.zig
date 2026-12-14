@@ -1,5 +1,5 @@
 const keel = @import("keel");
-const Math = @import("Math.zig");
+const Math = @import("math");
 
 comptime {
     keel.exportPlugin(.{

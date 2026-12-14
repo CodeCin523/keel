@@ -21,6 +21,7 @@ const Candidate = struct {
     build: abi.BuildFn,
     record: Library,
     existing: ?u16,
+    hooked: bool,
     mark: enum { none, visiting, done },
 };
 
@@ -56,7 +57,9 @@ pub fn load(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void {
     var cands: std.ArrayList(Candidate) = .empty;
     defer cands.deinit(host.gpa);
     var committed = false;
-    defer if(!committed) for (cands.items) |*c| c.lib.close();
+    defer if(!committed) for (cands.items) |*c| {
+        if(!c.hooked) c.lib.close();
+    };
 
     try open(host, dir_path, &cands);
     if(cands.items.len == 0) return;
@@ -94,20 +97,22 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
         if(!isLibrary(entry)) continue;
         errdefer if(!Thread.hasError()) Thread.setError(entry.name);
 
-        const hash = if(comptime options.hot_reload) try hashFile(host, dir, entry.name) else 0;
+        const bytes = if(comptime options.hot_reload) try dir.readFileAlloc(host.io, entry.name, host.gpa, .unlimited) else &.{};
+        defer if(comptime options.hot_reload) host.gpa.free(bytes);
+        const hash = if(comptime options.hot_reload) std.hash.Wyhash.hash(0, bytes) else 0;
         const existing = if(comptime options.hot_reload) findRecord(host, entry.name) else @as(?u16, null);
         if(existing) |ri| {
             if(host.records.items[ri].hash == hash) continue;
         }
 
-        const path = if(existing != null) try copyLibrary(host, dir, dir_path, entry.name) else try std.fs.path.join(host.gpa, &.{dir_path, entry.name});
+        const path = if(comptime options.hot_reload) try copyLibrary(host, dir, dir_path, entry.name, bytes) else try std.fs.path.join(host.gpa, &.{dir_path, entry.name});
         defer host.gpa.free(path);
         var lib = try std.DynLib.open(path);
         errdefer lib.close();
         const m = lib.lookup(*const abi.PluginManifest, abi.export_symbol_plugin) orelse return error.MissingSymbol;
         const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
-        if(!m.name.isValid() or m.name.len == 0 or !m.dependencies.isValid()) return error.InvalidArg;
         if(!abi.Version.abi.satisfies(m.abi)) return error.Version;
+        if(!m.name.isValid() or m.name.len == 0 or !m.dependencies.isValid()) return error.InvalidArg;
         for (m.dependencies.items()) |dep| {
             if(!dep.name.isValid() or dep.name.len == 0) return error.InvalidArg;
         }
@@ -121,20 +126,21 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
             .build = build_fn,
             .record = .{.file = try a.dupe(u8, entry.name), .hash = hash, .plugin = try builder.copyName(a, m.name), .version = m.version, .dependencies = deps},
             .existing = existing,
+            .hooked = false,
             .mark = .none,
         });
     }
 }
 
-fn copyLibrary(host: *Host, dir: std.Io.Dir, dir_path: []const u8, file: []const u8) ![]u8 {
-    try dir.createDirPath(host.io, ".keel");
+fn copyLibrary(host: *Host, dir: std.Io.Dir, dir_path: []const u8, file: []const u8, bytes: []const u8) ![]u8 {
+    try dir.createDirPath(host.io, &host.copy_dir);
     for (host.patch_dirs.items) |known| {
         if(std.mem.eql(u8, known, dir_path)) break;
     } else try host.patch_dirs.append(host.gpa, try host.arena.allocator().dupe(u8, dir_path));
     host.copies += 1;
-    const copy_name = try std.fmt.allocPrint(host.gpa, ".keel/{d}.{s}", .{host.copies, file});
+    const copy_name = try std.fmt.allocPrint(host.gpa, "{s}/{d}.{s}", .{&host.copy_dir, host.copies, file});
     defer host.gpa.free(copy_name);
-    try std.Io.Dir.copyFile(dir, file, dir, copy_name, host.io, .{});
+    try dir.writeFile(host.io, .{.sub_path = copy_name, .data = bytes, .flags = .{.exclusive = true}});
     return std.fs.path.join(host.gpa, &.{dir_path, copy_name});
 }
 
@@ -179,20 +185,25 @@ fn findCandidate(cands: []Candidate, name: abi.Name) ?u16 {
     return null;
 }
 
+const Mark = @FieldType(Candidate, "mark");
+
 fn sortPlugins(host: *Host, cands: []Candidate) abi.Error![]u16 {
     const order = try host.gpa.alloc(u16, cands.len);
     errdefer host.gpa.free(order);
-    const stack = try host.gpa.alloc(u16, cands.len);
+    const stack = try host.gpa.alloc(u16, cands.len + host.records.items.len);
     defer host.gpa.free(stack);
+    const marks = try host.gpa.alloc(Mark, host.records.items.len);
+    defer host.gpa.free(marks);
+    @memset(marks, .none);
     var n: usize = 0;
     var depth: usize = 0;
-    for (0..cands.len) |i| try visitPlugin(host, cands, @intCast(i), order, &n, stack, &depth);
+    for (0..cands.len) |i| try visitPlugin(host, cands, marks, @intCast(i), order, &n, stack, &depth);
     return order;
 }
 
-fn visitPlugin(host: *Host, cands: []Candidate, i: u16, order: []u16, n: *usize, stack: []u16, depth: *usize) abi.Error!void {
-    const c = &cands[i];
-    switch(c.mark) {
+fn visitPlugin(host: *Host, cands: []Candidate, marks: []Mark, i: u16, order: []u16, n: *usize, stack: []u16, depth: *usize) abi.Error!void {
+    const mark = if(i < cands.len) &cands[i].mark else &marks[i - cands.len];
+    switch(mark.*) {
         .done => return,
         .visiting => {
             var names: [16]abi.Name = undefined;
@@ -200,7 +211,7 @@ fn visitPlugin(host: *Host, cands: []Candidate, i: u16, order: []u16, n: *usize,
             const from = std.mem.indexOfScalar(u16, stack[0..depth.*], i).?;
             for (stack[from..depth.*]) |j| {
                 if(count == names.len) break;
-                names[count] = cands[j].record.plugin;
+                names[count] = pluginRecord(host, cands, j).plugin;
                 count += 1;
             }
             Thread.setCycle(names[0..count]);
@@ -208,27 +219,34 @@ fn visitPlugin(host: *Host, cands: []Candidate, i: u16, order: []u16, n: *usize,
         },
         .none => {},
     }
-    c.mark = .visiting;
+    mark.* = .visiting;
     stack[depth.*] = i;
     depth.* += 1;
-    for (c.record.dependencies) |dep| {
-        if(findCandidate(cands, dep.name)) |j| try visitPlugin(host, cands, j, order, n, stack, depth);
+    for (pluginRecord(host, cands, i).dependencies) |dep| {
+        if(pluginNode(host, cands, dep.name)) |j| try visitPlugin(host, cands, marks, j, order, n, stack, depth);
     }
     depth.* -= 1;
-    c.mark = .done;
+    mark.* = .done;
+    if(i >= cands.len) return;
     order[n.*] = i;
     n.* += 1;
+}
+
+fn pluginNode(host: *Host, cands: []Candidate, name: abi.Name) ?u16 {
+    if(findCandidate(cands, name)) |i| return i;
+    for (host.records.items, 0..) |r, ri| {
+        if(r.plugin.eql(name)) return @intCast(cands.len + ri);
+    }
+    return null;
+}
+
+fn pluginRecord(host: *Host, cands: []Candidate, i: u16) *const Library {
+    return if(i < cands.len) &cands[i].record else &host.records.items[i - cands.len];
 }
 
 fn isLibrary(entry: std.Io.Dir.Entry) bool {
     if(entry.kind != .file and entry.kind != .sym_link) return false;
     return std.mem.endsWith(u8, entry.name, comptime builtin.target.dynamicLibSuffix());
-}
-
-fn hashFile(host: *Host, dir: std.Io.Dir, file: []const u8) !u64 {
-    const bytes = try dir.readFileAlloc(host.io, file, host.gpa, .unlimited);
-    defer host.gpa.free(bytes);
-    return std.hash.Wyhash.hash(0, bytes);
 }
 
 fn findRecord(host: *Host, file: []const u8) ?u16 {
@@ -271,7 +289,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
             plans.appendAssumeCapacity(.{.manifest = m, .candidate = st.candidate, .sid = null, .keep = false, .added = m.actions.len, .moved = false, .state = null, .prepared = null, .mark = .none});
             continue;
         };
-        if(comptime !options.hot_reload) unreachable;
+        if(comptime !options.hot_reload) return error.Duplicate;
         const i = @intFromEnum(sid);
         const cold = &host.server_cold.items[i];
         if(candidateOfRecord(cands, cold.plugin) != st.candidate) return error.Duplicate;
@@ -305,9 +323,26 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
     try host.retired.ensureUnusedCapacity(host.gpa, moved);
     try host.libraries.ensureUnusedCapacity(host.gpa, cands.len);
     try host.records.ensureUnusedCapacity(host.gpa, cands.len);
-    var patched: std.ArrayList(abi.ServerId) = .empty;
+    var patched: std.ArrayList(Patched) = .empty;
     defer patched.deinit(host.gpa);
     try patched.ensureTotalCapacity(host.gpa, plans.items.len);
+    var backups: std.ArrayList(Backup) = .empty;
+    defer {
+        for (backups.items) |bk| host.gpa.free(bk.bytes);
+        backups.deinit(host.gpa);
+    }
+    if(comptime options.hot_reload) {
+        for (plans.items) |*p| {
+            if(p.keep or p.moved or p.manifest.patch == null) continue;
+            const i = @intFromEnum(p.sid orelse continue);
+            const cold = &host.server_cold.items[i];
+            const layout = cold.manifest.state orelse continue;
+            const state = host.servers[i].state orelse continue;
+            if(!cold.alive.load(.acquire)) continue;
+            try backups.ensureUnusedCapacity(host.gpa, 1);
+            backups.appendAssumeCapacity(.{.sid = p.sid.?, .bytes = try host.gpa.dupe(u8, @as([*]const u8, @ptrCast(state))[0..layout.size])});
+        }
+    }
     const record_of = try host.gpa.alloc(u16, cands.len);
     defer host.gpa.free(record_of);
     const old_records = try host.gpa.alloc(Library, cands.len);
@@ -362,7 +397,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
             if(cold.action_ids.get(a.name.slice())) |aid| {
                 const ai = @intFromEnum(aid.action);
                 saved_actions.appendAssumeCapacity(.{.index = ai, .hot = host.actions[ai], .cold = host.action_cold.items[ai]});
-                host.actions[ai] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret), .flags = a.flags};
+                host.actions[ai] = .{.func = a.func.?, .arg_hash = .of(a.arg), .ret_hash = .of(a.ret), .flags = a.flags, .server = sid};
                 host.action_cold.items[ai].manifest = a.*;
             } else host.addAction(&cold.action_ids, sid, a);
         }
@@ -372,16 +407,17 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
             p.state = null;
         }
         cold.manifest = p.manifest.*;
-        patched.appendAssumeCapacity(sid);
+        patched.appendAssumeCapacity(.{.sid = sid, .candidate = p.candidate});
     }
 
     const rt = &host.runtime;
     if(comptime options.hot_reload) {
-        for (patched.items) |sid| {
-            const outcome = callPatch(host, sid, rt);
+        for (patched.items) |pt| {
+            const outcome = callPatch(host, pt.sid, rt) orelse continue;
+            cands[pt.candidate].hooked = true;
             if(outcome.isOk()) continue;
-            if(!Thread.hasError()) Thread.setError(host.server_cold.items[@intFromEnum(sid)].manifest.name.slice());
-            undo(host, cands, record_of, old_records, saved.items, saved_actions.items, before);
+            if(!Thread.hasError()) Thread.setError(host.server_cold.items[@intFromEnum(pt.sid)].manifest.name.slice());
+            undo(host, cands, record_of, old_records, saved.items, saved_actions.items, backups.items, before);
             return outcome.check();
         }
     }
@@ -410,7 +446,17 @@ const SavedAction = struct {
     cold: ActionCold,
 };
 
-fn undo(host: *Host, cands: []Candidate, record_of: []const u16, old_records: []const Library, saved: []const Saved, saved_actions: []const SavedAction, before: Snapshot) void {
+const Patched = struct {
+    sid: abi.ServerId,
+    candidate: u16,
+};
+
+const Backup = struct {
+    sid: abi.ServerId,
+    bytes: []u8,
+};
+
+fn undo(host: *Host, cands: []Candidate, record_of: []const u16, old_records: []const Library, saved: []const Saved, saved_actions: []const SavedAction, backups: []const Backup, before: Snapshot) void {
     for (saved) |sv| {
         const i = @intFromEnum(sv.sid);
         const cold = &host.server_cold.items[i];
@@ -419,6 +465,7 @@ fn undo(host: *Host, cands: []Candidate, record_of: []const u16, old_records: []
         host.servers[i] = sv.hot;
         cold.manifest = sv.manifest;
     }
+    for (backups) |bk| @memcpy(@as([*]u8, @ptrCast(host.servers[@intFromEnum(bk.sid)].state.?))[0..bk.bytes.len], bk.bytes);
     for (saved_actions) |sa| {
         host.actions[sa.index] = sa.hot;
         host.action_cold.items[sa.index] = sa.cold;
@@ -438,6 +485,9 @@ fn undo(host: *Host, cands: []Candidate, record_of: []const u16, old_records: []
     }
     host.records.shrinkRetainingCapacity(before.records);
     host.libraries.shrinkRetainingCapacity(before.libraries);
+    for (cands) |c| {
+        if(c.hooked) host.libraries.appendAssumeCapacity(c.lib);
+    }
 }
 
 fn candidateOfRecord(cands: []Candidate, ri: u16) ?u16 {
@@ -523,6 +573,12 @@ fn dropPlan(host: *Host, p: *Plan) void {
 fn sameServer(a: *const abi.ServerManifest, b: *const abi.ServerManifest) bool {
     if(a.version.toInt() != b.version.toInt() or @as(u32, @bitCast(a.flags)) != @as(u32, @bitCast(b.flags))) return false;
     if(abi.StructHash.of(a.state) != abi.StructHash.of(b.state)) return false;
+    const ad = a.dependencies.items();
+    const bd = b.dependencies.items();
+    if(ad.len != bd.len) return false;
+    for (ad, bd) |x, y| {
+        if(!x.name.eql(y.name) or x.want.toInt() != y.want.toInt()) return false;
+    }
     const aa = a.actions.items();
     const ba = b.actions.items();
     if(aa.len != ba.len) return false;
@@ -559,11 +615,11 @@ fn migrateState(old: ?*const abi.Struct, old_state: ?*anyopaque, new: ?*const ab
     };
 }
 
-fn callPatch(host: *Host, sid: abi.ServerId, rt: *const abi.Runtime) abi.Outcome {
+fn callPatch(host: *Host, sid: abi.ServerId, rt: *const abi.Runtime) ?abi.Outcome {
     const i = @intFromEnum(sid);
     const cold = &host.server_cold.items[i];
-    if(!cold.alive.load(.acquire)) return .ok;
-    const f = cold.manifest.patch orelse return .ok;
+    if(!cold.alive.load(.acquire)) return null;
+    const f = cold.manifest.patch orelse return null;
     const t = Thread.beginPatch();
     defer Thread.endPatch(t);
     return f(host.servers[i].state, rt);

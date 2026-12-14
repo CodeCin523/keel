@@ -99,7 +99,7 @@ fn writeScalar(kind: abi.FieldKind, size: u64, v: abi.Scalar, dst: []u8) abi.Err
     switch(kind) {
         .bool => {
             if(v.kind != .bool) return error.TypeMismatch;
-            dst[0] = v.v.b;
+            dst[0] = @intFromBool(v.v.b != 0);
         },
         .uint, .sint => switch(v.kind) {
             .u64 => try writeInt(kind == .sint, size, dst, v.v.u),
@@ -361,6 +361,9 @@ test "decode" {
     try testing.expectEqual(&x, t.ptr.?);
     try testing.expectEqualStrings("borrowed", t.view.slice());
     try testing.expectEqual(@as(u64, 0xDEAD), t.blob);
+
+    try decodeOne(&t, sampleArg("flag", &.{.{.kind = .bool, .v = .{.b = 7}}}));
+    try testing.expectEqual(@as(u8, 1), t.flag);
 }
 
 test "decode refusals" {

@@ -1,5 +1,6 @@
 const keel = @import("keel");
 const Counter = @import("counter");
+const options = @import("forwarder_options");
 
 const Forwarder = @This();
 
@@ -11,9 +12,16 @@ pub const keel_actions = .{
     .init = keel.lifecycle(init, .{}),
     .relay = keel.action(relay, .{}),
 };
+pub const keel_patch = patch;
 
 fn init(f: *Forwarder) void {
     _ = f;
+}
+
+fn patch(f: *Forwarder, rt: keel.Runtime) error{Full}!void {
+    _ = f;
+    _ = rt;
+    if(options.refuse_patch) return error.Full;
 }
 
 fn relay(f: *Forwarder, rt: keel.Runtime, args: Counter.Amount) (keel.abi.Error || error{Full})!Counter.Total {

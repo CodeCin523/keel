@@ -36,16 +36,18 @@ pub fn build(b: *std.Build) void {
     const plugins = b.addWriteFiles();
 
     var counter: *std.Build.Module = undefined;
-    for (1..8) |variant| {
+    for (1..10) |variant| {
         const counter_options = b.addOptions();
         counter_options.addOption(u16, "variant", @intCast(variant));
+        const counter_options_module = counter_options.createModule();
         const types = b.createModule(.{.root_source_file = b.path("examples/counter/Counter.zig"), .imports = &.{
             .{.name = "keel", .module = keel},
-            .{.name = "counter_options", .module = counter_options.createModule()},
+            .{.name = "counter_options", .module = counter_options_module},
         }});
         const lib = plugin(b, target, optimize, "counter", "examples/counter/plugin.zig", &.{
             .{.name = "keel", .module = keel},
             .{.name = "counter", .module = types},
+            .{.name = "counter_options", .module = counter_options_module},
         });
         if(variant == 1) {
             counter = types;
@@ -57,17 +59,49 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const forwarder = b.createModule(.{.root_source_file = b.path("examples/forwarder/Forwarder.zig"), .imports = &.{
-        .{.name = "keel", .module = keel},
-        .{.name = "counter", .module = counter},
-    }});
-    const math = b.createModule(.{.root_source_file = b.path("examples/math/Math.zig"), .imports = &.{.{.name = "keel", .module = keel}}});
-    for ([_]struct { []const u8, []const u8, []const std.Build.Module.Import }{
-        .{"forwarder", "examples/forwarder/plugin.zig", &.{.{.name = "keel", .module = keel}, .{.name = "counter", .module = counter}}},
-        .{"math", "examples/math/plugin.zig", &.{.{.name = "keel", .module = keel}}},
-    }) |p| {
-        const lib = plugin(b, target, optimize, p[0], p[1], p[2]);
-        _ = plugins.addCopyFile(lib.getEmittedBin(), b.fmt("{s}{s}", .{p[0], dyn}));
+    var forwarder: *std.Build.Module = undefined;
+    for (1..3) |variant| {
+        const forwarder_options = b.addOptions();
+        forwarder_options.addOption(bool, "refuse_patch", variant == 2);
+        const types = b.createModule(.{.root_source_file = b.path("examples/forwarder/Forwarder.zig"), .imports = &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "counter", .module = counter},
+            .{.name = "forwarder_options", .module = forwarder_options.createModule()},
+        }});
+        const lib = plugin(b, target, optimize, "forwarder", "examples/forwarder/plugin.zig", &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "forwarder", .module = types},
+        });
+        if(variant == 1) {
+            forwarder = types;
+            _ = plugins.addCopyFile(lib.getEmittedBin(), b.fmt("forwarder{s}", .{dyn}));
+        } else {
+            const dir = b.addWriteFiles();
+            _ = dir.addCopyFile(lib.getEmittedBin(), b.fmt("forwarder{s}", .{dyn}));
+            options.addOptionPathDirectory(b.fmt("forwarder_v{d}_dir", .{variant}), dir.getDirectory());
+        }
+    }
+
+    var math: *std.Build.Module = undefined;
+    for (1..3) |variant| {
+        const math_options = b.addOptions();
+        math_options.addOption(bool, "depends_on_counter", variant == 2);
+        const types = b.createModule(.{.root_source_file = b.path("examples/math/Math.zig"), .imports = &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "math_options", .module = math_options.createModule()},
+        }});
+        const lib = plugin(b, target, optimize, "math", "examples/math/plugin.zig", &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "math", .module = types},
+        });
+        if(variant == 1) {
+            math = types;
+            _ = plugins.addCopyFile(lib.getEmittedBin(), b.fmt("math{s}", .{dyn}));
+        } else {
+            const dir = b.addWriteFiles();
+            _ = dir.addCopyFile(lib.getEmittedBin(), b.fmt("math{s}", .{dyn}));
+            options.addOptionPathDirectory(b.fmt("math_v{d}_dir", .{variant}), dir.getDirectory());
+        }
     }
     options.addOptionPathDirectory("plugins_dir", plugins.getDirectory());
 
