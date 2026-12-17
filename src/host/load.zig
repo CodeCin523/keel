@@ -20,6 +20,7 @@ const Candidate = struct {
     manifest: *const abi.PluginManifest,
     build: abi.BuildFn,
     record: Library,
+    copy: []const u8,
     existing: ?u16,
     hooked: bool,
     mark: enum { none, visiting, done },
@@ -55,11 +56,17 @@ const View = struct {
 
 pub fn load(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void {
     var cands: std.ArrayList(Candidate) = .empty;
-    defer cands.deinit(host.gpa);
     var committed = false;
-    defer if(!committed) for (cands.items) |*c| {
-        if(!c.hooked) c.lib.close();
-    };
+    defer {
+        for (cands.items) |*c| {
+            if(!committed and !c.hooked) {
+                c.lib.close();
+                if(comptime options.hot_reload) std.Io.Dir.cwd().deleteFile(host.io, c.copy) catch {};
+            }
+            if(comptime options.hot_reload) host.gpa.free(c.copy);
+        }
+        cands.deinit(host.gpa);
+    }
 
     try open(host, dir_path, &cands);
     if(cands.items.len == 0) return;
@@ -100,13 +107,14 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
         const bytes = if(comptime options.hot_reload) try dir.readFileAlloc(host.io, entry.name, host.gpa, .unlimited) else &.{};
         defer if(comptime options.hot_reload) host.gpa.free(bytes);
         const hash = if(comptime options.hot_reload) std.hash.Wyhash.hash(0, bytes) else 0;
-        const existing = if(comptime options.hot_reload) findRecord(host, entry.name) else @as(?u16, null);
-        if(existing) |ri| {
-            if(host.records.items[ri].hash == hash) continue;
+        if(comptime options.hot_reload) {
+            if(isLoaded(host, hash)) continue;
         }
 
         const path = if(comptime options.hot_reload) try copyLibrary(host, dir, dir_path, entry.name, bytes) else try std.fs.path.join(host.gpa, &.{dir_path, entry.name});
-        defer host.gpa.free(path);
+        var owned = false;
+        defer if(!owned) host.gpa.free(path);
+        errdefer if(comptime options.hot_reload) std.Io.Dir.cwd().deleteFile(host.io, path) catch {};
         var lib = try std.DynLib.open(path);
         errdefer lib.close();
         const m = lib.lookup(*const abi.PluginManifest, abi.export_symbol_plugin) orelse return error.MissingSymbol;
@@ -116,6 +124,7 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
         for (m.dependencies.items()) |dep| {
             if(!dep.name.isValid() or dep.name.len == 0) return error.InvalidArg;
         }
+        const existing = if(comptime options.hot_reload) findPlugin(host, m.name) else @as(?u16, null);
 
         const a = host.arena.allocator();
         const deps = try a.dupe(abi.Dependency, m.dependencies.items());
@@ -124,11 +133,13 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
             .lib = lib,
             .manifest = m,
             .build = build_fn,
-            .record = .{.file = try a.dupe(u8, entry.name), .hash = hash, .plugin = try builder.copyName(a, m.name), .version = m.version, .dependencies = deps},
+            .record = .{.hash = hash, .plugin = try builder.copyName(a, m.name), .version = m.version, .dependencies = deps},
+            .copy = if(comptime options.hot_reload) path else &.{},
             .existing = existing,
             .hooked = false,
             .mark = .none,
         });
+        owned = options.hot_reload;
     }
 }
 
@@ -150,10 +161,10 @@ fn checkPlugins(host: *Host, cands: []Candidate) abi.Error!void {
         for (cands[0..i]) |*o| {
             if(o.record.plugin.eql(c.record.plugin)) return error.Duplicate;
         }
-        if(c.existing) |ri| {
-            if(!host.records.items[ri].plugin.eql(c.record.plugin)) return error.Incompatible;
-        } else for (host.records.items) |r| {
-            if(r.plugin.eql(c.record.plugin)) return error.Duplicate;
+        if(c.existing == null) {
+            for (host.records.items) |r| {
+                if(r.plugin.eql(c.record.plugin)) return error.Duplicate;
+            }
         }
         for (c.record.dependencies) |dep| {
             const v = pluginVersion(host, cands, dep.name) orelse return error.NotFound;
@@ -249,9 +260,16 @@ fn isLibrary(entry: std.Io.Dir.Entry) bool {
     return std.mem.endsWith(u8, entry.name, comptime builtin.target.dynamicLibSuffix());
 }
 
-fn findRecord(host: *Host, file: []const u8) ?u16 {
+fn isLoaded(host: *Host, hash: u64) bool {
+    for (host.records.items) |r| {
+        if(r.hash == hash) return true;
+    }
+    return false;
+}
+
+fn findPlugin(host: *Host, name: abi.Name) ?u16 {
     for (host.records.items, 0..) |r, i| {
-        if(std.mem.eql(u8, r.file, file)) return @intCast(i);
+        if(r.plugin.eql(name)) return @intCast(i);
     }
     return null;
 }
@@ -307,7 +325,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
             plan.state = try host.allocState(m.state, m.state_default);
             plan.moved = true;
             moved += 1;
-            try migrateState(cold.manifest.state, host.servers[i].state, m.state, plan.state);
+            try migrateState(cold.manifest.state, host.servers[i].state, cold.manifest.state_default, m.state, plan.state);
         }
     }
 
@@ -604,12 +622,13 @@ fn checkActions(cold: *const ServerCold, m: *const abi.ServerManifest) abi.Error
     return added;
 }
 
-fn migrateState(old: ?*const abi.Struct, old_state: ?*anyopaque, new: ?*const abi.Struct, new_state: ?*anyopaque) abi.Error!void {
+fn migrateState(old: ?*const abi.Struct, old_state: ?*anyopaque, old_default: ?*const anyopaque, new: ?*const abi.Struct, new_state: ?*anyopaque) abi.Error!void {
     const os = old orelse return;
     const ns = new orelse return;
     const ob: []const u8 = if(old_state) |p| @as([*]const u8, @ptrCast(p))[0..os.size] else &.{};
+    const od: ?[]const u8 = if(old_default) |p| @as([*]const u8, @ptrCast(p))[0..os.size] else null;
     const nb: []u8 = if(new_state) |p| @as([*]u8, @ptrCast(p))[0..ns.size] else &.{};
-    ir.migrate(os, ob, ns, nb) catch |e| return switch(e) {
+    ir.migrate(os, ob, od, ns, nb) catch |e| return switch(e) {
         error.OutOfMemory => e,
         else => error.Incompatible,
     };

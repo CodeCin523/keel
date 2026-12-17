@@ -181,7 +181,7 @@ fn readField(f: *const abi.Field, src: []const u8, scratch: std.mem.Allocator) a
 
 fn readScalar(kind: abi.FieldKind, size: u64, src: []const u8) abi.Scalar {
     return switch(kind) {
-        .bool => .{.kind = .bool, .v = .{.b = src[0]}},
+        .bool => .{.kind = .bool, .v = .{.b = @intFromBool(src[0] != 0)}},
         .uint => .fromU64(switch(size) {
             1 => load(u8, src),
             2 => load(u16, src),
@@ -211,15 +211,19 @@ fn one(scratch: std.mem.Allocator, v: abi.Scalar) abi.Error![]const abi.Scalar {
 // ################################################################################ //
 
 /// `new_bytes` already holds the new defaults; fields missing from `old` keep them.
-pub fn migrate(old: *const abi.Struct, old_bytes: []const u8, new: *const abi.Struct, new_bytes: []u8) abi.Error!void {
+/// Old array elements past the new count must still hold `old_default`'s value.
+pub fn migrate(old: *const abi.Struct, old_bytes: []const u8, old_default: ?[]const u8, new: *const abi.Struct, new_bytes: []u8) abi.Error!void {
     if(old_bytes.len != old.size or new_bytes.len != new.size) return error.InvalidArg;
+    if(old_default) |d| {
+        if(d.len != old.size) return error.InvalidArg;
+    }
     for (new.fields.items()) |*nf| {
         const of = findField(old, nf.name) orelse continue;
-        try migrateField(of, old_bytes[of.offset..], nf, new_bytes[nf.offset..]);
+        try migrateField(of, old_bytes[of.offset..], if(old_default) |d| d[of.offset..] else null, nf, new_bytes[nf.offset..]);
     }
 }
 
-fn migrateField(of: *const abi.Field, src: []const u8, nf: *const abi.Field, dst: []u8) abi.Error!void {
+fn migrateField(of: *const abi.Field, src: []const u8, default: ?[]const u8, nf: *const abi.Field, dst: []u8) abi.Error!void {
     if(of.kind == nf.kind and of.shape == nf.shape and of.size == nf.size and of.count == nf.count) {
         const n = nf.footprint().?;
         @memcpy(dst[0..n], src[0..n]);
@@ -240,6 +244,12 @@ fn migrateField(of: *const abi.Field, src: []const u8, nf: *const abi.Field, dst
 
     for (0..@min(of.count, nf.count)) |i| {
         try writeScalar(nf.kind, nf.size, readScalar(of.kind, of.size, src[i * of.size ..]), dst[i * nf.size ..]);
+    }
+    if(of.count > nf.count) {
+        const dropped = src[nf.count * of.size .. of.count * of.size];
+        if(default) |d| {
+            if(!std.mem.eql(u8, dropped, d[nf.count * of.size .. of.count * of.size])) return error.ValueRange;
+        } else if(!std.mem.allEqual(u8, dropped, 0)) return error.ValueRange;
     }
 }
 
@@ -392,7 +402,7 @@ test "encode" {
     defer arena.deinit();
 
     var x: u32 = 0;
-    const t: Sample = .{.ptr = &x, .view = .from("view")};
+    const t: Sample = .{.flag = 2, .ptr = &x, .view = .from("view")};
     const list = (try encode(&sample, std.mem.asBytes(&t), arena.allocator())).items();
 
     try testing.expectEqual(sample_fields.len - 1, list.len);
@@ -473,8 +483,9 @@ test "migrate" {
     const ns: abi.Struct = .{.name = .from("New"), .size = @sizeOf(New), .alignment = @alignOf(New), .fields = .from(&nf)};
 
     const old: Old = .{.a = 7, .b = -3, .gone = 9, .name = "kee\x00".*};
+    const old_default = std.mem.asBytes(&Old{});
     var new: New = .{};
-    try migrate(&os, std.mem.asBytes(&old), &ns, std.mem.asBytes(&new));
+    try migrate(&os, std.mem.asBytes(&old), old_default, &ns, std.mem.asBytes(&new));
     try testing.expectEqual(@as(u64, 7), new.a);
     try testing.expectEqual(@as(i64, -3), new.b);
     try testing.expectEqual(@as(u32, 77), new.fresh);
@@ -483,5 +494,24 @@ test "migrate" {
     var bad = nf;
     bad[1].kind = .float;
     const bs: abi.Struct = .{.name = .from("New"), .size = @sizeOf(New), .alignment = @alignOf(New), .fields = .from(&bad)};
-    try testing.expectError(error.TypeMismatch, migrate(&os, std.mem.asBytes(&old), &bs, std.mem.asBytes(&new)));
+    try testing.expectError(error.TypeMismatch, migrate(&os, std.mem.asBytes(&old), old_default, &bs, std.mem.asBytes(&new)));
+}
+
+test "migrate a shrinking array" {
+    const Old = extern struct { slots: [4]u32 = .{0, 0, 5, 5} };
+    const New = extern struct { slots: [2]u16 = @splat(0) };
+    const of = [_]abi.Field{.{.name = .from("slots"), .offset = 0, .size = 4, .count = 4, .kind = .uint, .shape = .@"inline"}};
+    const nf = [_]abi.Field{.{.name = .from("slots"), .offset = 0, .size = 2, .count = 2, .kind = .uint, .shape = .@"inline"}};
+    const os: abi.Struct = .{.name = .from("Old"), .size = @sizeOf(Old), .alignment = @alignOf(Old), .fields = .from(&of)};
+    const ns: abi.Struct = .{.name = .from("New"), .size = @sizeOf(New), .alignment = @alignOf(New), .fields = .from(&nf)};
+    const old_default = std.mem.asBytes(&Old{});
+
+    var new: New = .{};
+    const unused: Old = .{.slots = .{1, 2, 5, 5}};
+    try migrate(&os, std.mem.asBytes(&unused), old_default, &ns, std.mem.asBytes(&new));
+    try testing.expectEqualSlices(u16, &.{1, 2}, &new.slots);
+
+    const used: Old = .{.slots = .{1, 2, 3, 5}};
+    try testing.expectError(error.ValueRange, migrate(&os, std.mem.asBytes(&used), old_default, &ns, std.mem.asBytes(&new)));
+    try testing.expectError(error.ValueRange, migrate(&os, std.mem.asBytes(&unused), null, &ns, std.mem.asBytes(&new)));
 }

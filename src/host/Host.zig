@@ -58,7 +58,6 @@ pub const ServerCold = struct {
 };
 
 pub const Library = struct {
-    file: []const u8,
     hash: u64,
     plugin: abi.Name,
     version: abi.Version,

@@ -241,6 +241,15 @@ fn replace(io: std.Io, from: []const u8, to: std.Io.Dir, name: []const u8) !void
     try std.Io.Dir.copyFile(src, name, to, name, io, .{});
 }
 
+fn countCopies(io: std.Io, dir: std.Io.Dir, copy_dir: []const u8) !usize {
+    var copies = try dir.openDir(io, copy_dir, .{.iterate = true});
+    defer copies.close(io);
+    var it = copies.iterate();
+    var count: usize = 0;
+    while(try it.next(io)) |_| count += 1;
+    return count;
+}
+
 test "refused reloads keep the old image" {
     if(comptime !Host.build_options.hot_reload) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
@@ -293,10 +302,51 @@ test "refused reloads keep the old image" {
 
     try testing.expectEqual(@as(i64, 16), (try rt.call(add, .{})).total);
     try testing.expectEqual(@as(u32, 0), (try rt.call(try rt.action(counter, .patches), .{})).patches);
+    try testing.expectEqual(@as(usize, 3), try countCopies(io, tmp.dir, &host.copy_dir));
 
     try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
     try host.patch(dir, .fromMilliseconds(1000));
     try testing.expectEqual(@as(i64, 18), (try rt.call(add, .{})).total);
+    try testing.expectEqual(@as(usize, 4), try countCopies(io, tmp.dir, &host.copy_dir));
+}
+
+test "plugins are known by name, not by file" {
+    if(comptime !Host.build_options.hot_reload) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(testing.allocator, &.{".zig-cache", "tmp", &tmp.sub_path});
+    defer testing.allocator.free(dir);
+    const lib = comptime @import("builtin").target.dynamicLibSuffix();
+
+    var plugins = try std.Io.Dir.cwd().openDir(io, options.plugins_dir, .{});
+    defer plugins.close(io);
+    inline for (.{"counter", "forwarder", "math"}) |name| {
+        try std.Io.Dir.copyFile(plugins, name ++ lib, tmp.dir, name ++ lib, io, .{});
+    }
+
+    var host: Host = undefined;
+    try host.init(testing.allocator, io, .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer host.deinit();
+    try host.build(dir);
+    const rt = host.start();
+
+    const counter = try rt.server(Counter);
+    const add = try rt.action(counter, .add);
+    try rt.lifecycle(try rt.action(counter, .init), .{});
+    try testing.expectEqual(@as(i64, 11), (try rt.call(add, .{})).total);
+
+    try tmp.dir.deleteFile(io, "counter" ++ lib);
+    var v2 = try std.Io.Dir.cwd().openDir(io, options.counter_v2_dir, .{});
+    defer v2.close(io);
+    try std.Io.Dir.copyFile(v2, "counter" ++ lib, tmp.dir, "renamed" ++ lib, io, .{});
+    try host.patch(dir, .fromMilliseconds(1000));
+    try testing.expectEqual(@as(i64, 13), (try rt.call(add, .{})).total);
+
+    try host.patch(options.plugins_dir, .fromMilliseconds(1000));
+    try testing.expectEqual(@as(i64, 14), (try rt.call(add, .{})).total);
 }
 
 test "libraries load from copies the host owns" {
