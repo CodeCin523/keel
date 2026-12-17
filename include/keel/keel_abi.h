@@ -35,7 +35,7 @@ typedef struct {
     ((((uint32_t)(maj)) & KEEL_VERSION_MAJOR_MASK) << KEEL_VERSION_MAJOR_SHIFT) | \
     ((((uint32_t)(min)) & KEEL_VERSION_MINOR_MASK) << KEEL_VERSION_MINOR_SHIFT) | \
     ((((uint32_t)(pat)) & KEEL_VERSION_PATCH_MASK) << KEEL_VERSION_PATCH_SHIFT) }
-#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(0,6,0)
+#define KEEL_ABI_VERSION KEEL_MAKE_VERSION(0,7,0)
 
 static inline uint8_t keel_version_fits(uint32_t major, uint32_t minor, uint32_t patch) {
     return major <= KEEL_VERSION_MAJOR_MASK && minor <= KEEL_VERSION_MINOR_MASK && patch <= KEEL_VERSION_PATCH_MASK;
@@ -105,13 +105,12 @@ typedef uint32_t KeelOutcome;
 #define KEEL_OUTCOME_UNSUPPORTED 8u
 #define KEEL_OUTCOME_NOT_ALIVE 9u
 #define KEEL_OUTCOME_VALUE_RANGE 10u
-#define KEEL_OUTCOME_STALE 11u
-#define KEEL_OUTCOME_WRONG_THREAD 12u
-#define KEEL_OUTCOME_DENIED 13u
-#define KEEL_OUTCOME_CAPACITY 14u
-#define KEEL_OUTCOME_CYCLE 15u
-#define KEEL_OUTCOME_INCOMPATIBLE 16u
-#define KEEL_OUTCOME_BUSY 17u
+#define KEEL_OUTCOME_WRONG_THREAD 11u
+#define KEEL_OUTCOME_DENIED 12u
+#define KEEL_OUTCOME_CAPACITY 13u
+#define KEEL_OUTCOME_CYCLE 14u
+#define KEEL_OUTCOME_INCOMPATIBLE 15u
+#define KEEL_OUTCOME_BUSY 16u
 #define KEEL_OUTCOME_USER_BASE 0x10000u
 
 static inline uint8_t keel_outcome_is_ok(KeelOutcome o) { return o == KEEL_OUTCOME_OK; }
@@ -240,11 +239,11 @@ typedef struct KeelRuntime KeelRuntime;
 typedef struct KeelBuilder KeelBuilder;
 
 typedef void (*KeelServerDeinitFn)(void *state, const KeelRuntime *rt);
-typedef KeelOutcome (*KeelServerPatchFn)(void *state, const KeelRuntime *rt); /* not ok = the whole reload batch is undone */
+typedef KeelOutcome (*KeelServerPatchFn)(void *state, const KeelRuntime *rt);
 typedef KeelOutcome (*KeelActionFn)(void *state, const KeelRuntime *rt, const void *arg, void *ret);
 
 typedef struct {
-    KeelName name; /* a server name, or a plugin name for plugin dependencies */
+    KeelName name;
     KeelVersion want;
 } KeelDependency;
 
@@ -330,11 +329,6 @@ typedef struct {
 /* # RUNTIME && BUILDER                                                           # */
 /* ################################################################################ */
 
-/* Pointer arguments must be non-NULL, except: call_ptr/call_lifecycle arg and ret, free ptr,
- * and the *_info outs (NULL = not wanted).
- * The limited runtime (find_* to last_error) works on any thread and inside keel_patch.
- * The rest needs a started thread: thread_start, or the main thread. */
-
 typedef KeelOutcome (*KeelFindServerFn)(const KeelRuntime *rt, KeelName name, KeelServerId *out);
 typedef KeelOutcome (*KeelFindActionFn)(const KeelRuntime *rt, KeelServerId server, KeelName name, KeelActionId *out);
 
@@ -347,25 +341,17 @@ typedef void (*KeelFreeFn)(const KeelRuntime *rt, void *ptr, uint64_t size, uint
 typedef void (*KeelSetErrorFn)(const KeelRuntime *rt, KeelName message);
 typedef KeelName (*KeelLastErrorFn)(const KeelRuntime *rt);
 
-/* Gives the calling thread its scratch; it starts inside no server and reaches them through calls. */
 typedef KeelOutcome (*KeelThreadStartFn)(const KeelRuntime *rt);
 typedef KeelOutcome (*KeelThreadExitFn)(const KeelRuntime *rt);
-/* Sleeps at least min_delay_ns; a reload can commit meanwhile, and one in progress is waited for.
- * Not inside a non-pinned server. Waiting for a server's lock outside non-pinned servers works the same way. */
 typedef KeelOutcome (*KeelSafepointFn)(const KeelRuntime *rt, uint64_t min_delay_ns);
 
-/* server_write, server_read and action_impl are for PINNED servers only: other states are private. */
 typedef KeelOutcome (*KeelServerWriteFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, void **out);
 typedef KeelOutcome (*KeelServerReadFn)(const KeelRuntime *rt, KeelServerId server, KeelStructHash state, const void **out);
 typedef KeelOutcome (*KeelActionImplFn)(const KeelRuntime *rt, KeelActionId action, KeelStructHash arg_hash, KeelStructHash ret_hash, KeelActionFn *out);
 
-/* Be inside a server as if in one of its calls: takes its lock (shared for read, exclusive for write)
- * unless it is SELF_SYNC, until server_leave. */
 typedef KeelOutcome (*KeelServerEnterFn)(const KeelRuntime *rt, KeelServerId server);
 typedef KeelOutcome (*KeelServerLeaveFn)(const KeelRuntime *rt, KeelServerId server);
 
-/* LIFECYCLE actions only. Checks dependencies (present, version, alive) and MAIN_THREAD,
- * marks the server alive on success. */
 typedef KeelOutcome (*KeelCallLifecycleFn)(const KeelRuntime *rt, KeelActionId action,
     KeelStructHash arg_hash, const void *arg,
     KeelStructHash ret_hash, void *ret);
@@ -413,7 +399,6 @@ struct KeelRuntime {
     KeelScratchRestoreFn scratch_restore;
 };
 
-/* The manifest and everything it points to (except functions) only needs to live until register_server returns. */
 typedef KeelOutcome (*KeelRegisterServerFn)(const KeelBuilder *b, const KeelServerManifest *m);
 // later : typedef KeelOutcome (*KeelOverwriteServerFn)(const KeelBuilder *b, const KeelServerManifest *m);
 // maybe? : typedef KeelOutcome (*KeelOverwriteActionFn)(const KeelBuilder *b, const KeelDependency server, const KeelActionManifest *m);

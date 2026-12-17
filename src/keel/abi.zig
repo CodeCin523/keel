@@ -14,7 +14,7 @@ pub const Version = packed struct(u32) {
     minor: u10,
     major: u10,
 
-    pub const abi: Version = .init(0,6,0);
+    pub const abi: Version = .init(0,7,0);
 
     pub fn init(major: u10, minor: u10, patch: u12) Version {
         return .{.major = major, .minor = minor, .patch = patch};
@@ -186,13 +186,12 @@ pub const Outcome = enum(u32) {
     unsupported = 8,
     not_alive = 9,
     value_range = 10,
-    stale = 11,
-    wrong_thread = 12,
-    denied = 13,
-    capacity = 14,
-    cycle = 15,
-    incompatible = 16,
-    busy = 17,
+    wrong_thread = 11,
+    denied = 12,
+    capacity = 13,
+    cycle = 14,
+    incompatible = 15,
+    busy = 16,
     _,
 
     pub const user_base: u32 = 0x10000;
@@ -217,7 +216,6 @@ pub const Outcome = enum(u32) {
             error.Unsupported => .unsupported,
             error.NotAlive => .not_alive,
             error.ValueRange => .value_range,
-            error.Stale => .stale,
             error.WrongThread => .wrong_thread,
             error.Denied => .denied,
             error.Capacity => .capacity,
@@ -241,7 +239,6 @@ pub const Outcome = enum(u32) {
             .unsupported => error.Unsupported,
             .not_alive => error.NotAlive,
             .value_range => error.ValueRange,
-            .stale => error.Stale,
             .wrong_thread => error.WrongThread,
             .denied => error.Denied,
             .capacity => error.Capacity,
@@ -264,7 +261,6 @@ pub const Error = error{
     Unsupported,
     NotAlive,
     ValueRange,
-    Stale,
     WrongThread,
     Denied,
     Capacity,

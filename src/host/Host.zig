@@ -37,6 +37,8 @@ pub const Guard = struct {
     lock: std.Io.RwLock,
     pinned: bool,
     self_sync: bool,
+    alive: std.atomic.Value(bool),
+    initializer: std.atomic.Value(?*Thread),
 };
 
 pub const hold_write: u16 = 0x8000;
@@ -52,7 +54,6 @@ pub const ActionCold = struct {
 pub const ServerCold = struct {
     manifest: abi.ServerManifest,
     action_ids: std.StringArrayHashMapUnmanaged(abi.ActionId),
-    alive: std.atomic.Value(bool),
     plugin: u16,
 };
 
@@ -329,8 +330,8 @@ pub fn deinitServers(host: *Host) void {
         std.mem.copyForwards(abi.ServerId, alive[next..alive.len - 1], alive[next + 1..]);
         host.init_count -= 1;
         const cold = &host.server_cold.items[sid];
-        cold.alive.store(false, .release);
         if(cold.manifest.deinit) |d| d(host.servers[sid].state, rt);
+        host.guards[sid].alive.store(false, .release);
     }
 }
 
@@ -370,8 +371,8 @@ pub fn commitServer(host: *Host, m: abi.ServerManifest, prepared: Prepared, plug
     const sid: abi.ServerId = @enumFromInt(host.server_count);
     for (m.actions.items()) |*a| host.addAction(&p.action_ids, sid, a);
     host.servers[host.server_count] = .{.state = p.state, .state_hash = .of(m.state)};
-    host.guards[host.server_count] = .{.lock = .init, .pinned = m.flags.pinned, .self_sync = m.flags.self_sync};
-    host.server_cold.appendAssumeCapacity(.{.manifest = m, .action_ids = p.action_ids, .alive = .init(false), .plugin = plugin});
+    host.guards[host.server_count] = .{.lock = .init, .pinned = m.flags.pinned, .self_sync = m.flags.self_sync, .alive = .init(false), .initializer = .init(null)};
+    host.server_cold.appendAssumeCapacity(.{.manifest = m, .action_ids = p.action_ids, .plugin = plugin});
     host.server_ids.putAssumeCapacity(m.name.slice(), sid);
     host.server_count += 1;
     return sid;
@@ -402,12 +403,21 @@ pub fn markAlive(host: *Host, server: abi.ServerId) void {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
 
-    const cold = &host.server_cold.items[@intFromEnum(server)];
-    if(cold.alive.load(.monotonic)) return;
+    const guard = &host.guards[@intFromEnum(server)];
+    if(guard.alive.load(.monotonic)) return;
     std.debug.assert(host.init_count < host.init_order.len);
     host.init_order[host.init_count] = server;
     host.init_count += 1;
-    cold.alive.store(true, .release);
+    guard.alive.store(true, .release);
+}
+
+pub fn isAlive(host: *Host, server: abi.ServerId) bool {
+    return host.guards[@intFromEnum(server)].alive.load(.acquire);
+}
+
+pub inline fn reachable(host: *Host, t: *Thread, server: abi.ServerId) bool {
+    const guard = &host.guards[@intFromEnum(server)];
+    return guard.alive.load(.acquire) or guard.initializer.load(.monotonic) == t;
 }
 
 
@@ -508,7 +518,7 @@ fn testServer(comptime name: []const u8, dependencies: []const abi.Dependency) S
         .patch = null,
         .actions = .empty,
         .dependencies = .from(dependencies),
-    }, .action_ids = .empty, .alive = .init(true), .plugin = 0};
+    }, .action_ids = .empty, .plugin = 0};
 }
 
 test "deinit order follows dependencies" {

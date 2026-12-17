@@ -40,7 +40,10 @@ test "typed runtime" {
     _ = try rt.call(peek, .{});
     try testing.expectEqualStrings("", rt.lastError());
 
-    const relay = try rt.action(try rt.server(Forwarder), .relay);
+    const forwarder = try rt.server(Forwarder);
+    const relay = try rt.action(forwarder, .relay);
+    try testing.expectError(error.NotAlive, rt.call(relay, .{.amount = 2}));
+    try rt.lifecycle(try rt.action(forwarder, .init), .{});
     try testing.expectEqual(@as(i64, 18), (try rt.call(relay, .{.amount = 2})).total);
     try testing.expectError(error.Full, rt.call(relay, .{.amount = 1000}));
     try testing.expectEqualStrings("Full", rt.lastError());
@@ -211,6 +214,7 @@ test "patch" {
     const patches = try rt.action(counter, .patches);
     const relay = try rt.action(try rt.server(Forwarder), .relay);
     try rt.lifecycle(try rt.action(counter, .init), .{});
+    try rt.lifecycle(try rt.action(try rt.server(Forwarder), .init), .{});
     try testing.expectEqual(@as(i64, 15), (try rt.call(add, .{.amount = 5})).total);
 
     try replace(io, options.counter_v2_dir, tmp.dir, "counter" ++ lib);
@@ -397,6 +401,52 @@ test "two plugins can't register the same server" {
     try testing.expectEqualStrings("counter", Host.Thread.lastError());
 }
 
+test "calls need an alive server" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host: Host = undefined;
+    const rt = try start(&host, threaded.io());
+    defer host.deinit();
+
+    const counter = try rt.server(Counter);
+    const add = try rt.action(counter, .add);
+    try testing.expectError(error.NotAlive, rt.call(add, .{}));
+    try testing.expectError(error.NotAlive, rt.enterWrite(counter));
+    if(comptime Host.build_options.ir) {
+        try testing.expectError(error.NotAlive, rt.callIr(add.id, &.{}));
+    }
+
+    try rt.lifecycle(try rt.action(counter, .init), .{});
+    try rt.lifecycle(try rt.action(try rt.server(Forwarder), .init), .{});
+    try testing.expectEqual(@as(i64, 11), (try rt.call(add, .{})).total);
+
+    host.deinitServers();
+    try testing.expectError(error.NotAlive, rt.call(add, .{}));
+    try testing.expect(!(try rt.serverInfo(counter.id)).alive);
+}
+
+test "direct access needs an alive server" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host: Host = undefined;
+    try host.init(testing.allocator, threaded.io(), .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer host.deinit();
+    try host.build(options.counter_v7_dir);
+    const rt = host.start();
+
+    const sid = try rt.findServer("counter");
+    const init = try rt.findAction(sid, "init");
+    const peek = try rt.findAction(sid, "peek");
+    var state: ?*const anyopaque = null;
+    var impl: ?abi.ActionFn = null;
+    try testing.expectEqual(abi.Outcome.not_alive, rt.raw.server_read(rt.raw, sid, .none, &state));
+    try testing.expectEqual(abi.Outcome.not_alive, rt.raw.action_impl(rt.raw, peek, .none, .none, &impl));
+
+    try testing.expectEqual(abi.Outcome.ok, rt.raw.call_lifecycle(rt.raw, init, .none, null, .none, null));
+    try testing.expectEqual(abi.Outcome.type_mismatch, rt.raw.server_read(rt.raw, sid, .none, &state));
+    try testing.expectEqual(abi.Outcome.type_mismatch, rt.raw.action_impl(rt.raw, peek, .none, .none, &impl));
+}
+
 test "lifecycle dependencies" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -464,6 +514,7 @@ test "patch while threads wait on a server lock" {
     try host.build(dir);
     const rt = host.start();
     try rt.lifecycle(try rt.action(try rt.server(Counter), .init), .{});
+    try rt.lifecycle(try rt.action(try rt.server(Forwarder), .init), .{});
     try std.Io.Dir.copyFile(plugins, "math" ++ lib, tmp.dir, "math" ++ lib, io, .{});
 
     var crowd: Crowd = .{.rt = rt, .io = io, .host = &host};

@@ -51,7 +51,7 @@ fn serverInfo(rt: ?*const abi.Runtime, server: abi.ServerId, state: ?*?*const ab
     if(state) |p| p.* = cold.manifest.state;
     if(version) |p| p.* = cold.manifest.version;
     if(flags) |p| p.* = cold.manifest.flags;
-    if(alive) |p| p.* = @intFromBool(cold.alive.load(.acquire));
+    if(alive) |p| p.* = @intFromBool(host.isAlive(server));
     return .ok;
 }
 fn actionInfo(rt: ?*const abi.Runtime, action: abi.ActionId, arg: ?*?*const abi.Struct, ret: ?*?*const abi.Struct, flags: ?*abi.ActionFlags) callconv(.c) abi.Outcome {
@@ -160,6 +160,7 @@ fn serverWrite(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructH
         if(out == null or !t.host.validServer(server)) return .invalid_arg;
     }
     if(!t.host.getServerCold(server).manifest.flags.pinned) return .denied;
+    if(!t.host.reachable(t, server)) return .not_alive;
     const hot = t.host.getServer(server);
     if(hot.state_hash != state) return .type_mismatch;
 
@@ -172,6 +173,7 @@ fn serverRead(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructHa
         if(out == null or !t.host.validServer(server)) return .invalid_arg;
     }
     if(!t.host.getServerCold(server).manifest.flags.pinned) return .denied;
+    if(!t.host.reachable(t, server)) return .not_alive;
     const hot = t.host.getServer(server);
     if(hot.state_hash != state) return .type_mismatch;
 
@@ -185,6 +187,7 @@ fn actionImpl(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.Struc
     }
     const hot = t.host.getAction(action);
     if(!t.host.getServerCold(hot.server).manifest.flags.pinned) return .denied;
+    if(!t.host.reachable(t, hot.server)) return .not_alive;
     if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return .type_mismatch;
 
     out.?.* = hot.func;
@@ -202,6 +205,7 @@ fn enter(rt: ?*const abi.Runtime, server: abi.ServerId, write: bool) abi.Outcome
     if(safety) {
         if(!t.host.validServer(server)) return .invalid_arg;
     }
+    if(!t.host.reachable(t, server)) return .not_alive;
     return switch(t.enterServer(server, write)) {
         .ok, .reloaded => .ok,
         .denied => .denied,
@@ -249,7 +253,7 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
                 Thread.setError(dep.name.slice());
                 return .version;
             }
-            if(!dcold.alive.load(.acquire)) {
+            if(!host.isAlive(sid)) {
                 Thread.setError(dep.name.slice());
                 return .not_alive;
             }
@@ -262,9 +266,12 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
             .capacity => return Thread.fail(.capacity),
         }
     }
+    const initializer = &host.guards[@intFromEnum(action.server)].initializer;
+    const outer = initializer.swap(t, .monotonic);
     const mark = t.mark();
     const outcome = hot.func(host.servers[@intFromEnum(action.server)].state, rt, arg, ret);
     t.restore(mark);
+    initializer.store(outer, .monotonic);
     t.leaveServer(action.server);
     if(!outcome.isOk()) return Thread.fail(outcome);
     host.markAlive(action.server);
@@ -283,6 +290,7 @@ fn callPtr(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHa
         if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return Thread.fail(.type_mismatch);
         if(hot.flags.lifecycle) return Thread.fail(.denied);
         if(hot.flags.main_thread and t != host.main) return Thread.fail(.wrong_thread);
+        if(!host.reachable(t, action.server)) return Thread.fail(.not_alive);
 
         switch(t.enterServer(action.server, !hot.flags.readonly)) {
             .ok => break,
@@ -318,6 +326,7 @@ fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgLi
         const cold = host.getActionCold(action);
         if(cold.manifest.flags.lifecycle) return Thread.fail(.denied);
         if(cold.manifest.flags.main_thread and t != host.main) return Thread.fail(.wrong_thread);
+        if(!host.reachable(t, action.server)) return Thread.fail(.not_alive);
 
         ret = null;
         ret_layout = cold.manifest.ret;

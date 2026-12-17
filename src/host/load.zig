@@ -338,7 +338,7 @@ fn commit(host: *Host, cands: []Candidate, staged: []const Staged) !void {
             const cold = &host.server_cold.items[i];
             const layout = cold.manifest.state orelse continue;
             const state = host.servers[i].state orelse continue;
-            if(!cold.alive.load(.acquire)) continue;
+            if(!host.isAlive(p.sid.?)) continue;
             try backups.ensureUnusedCapacity(host.gpa, 1);
             backups.appendAssumeCapacity(.{.sid = p.sid.?, .bytes = try host.gpa.dupe(u8, @as([*]const u8, @ptrCast(state))[0..layout.size])});
         }
@@ -500,19 +500,19 @@ fn candidateOfRecord(cands: []Candidate, ri: u16) ?u16 {
 fn view(host: *Host, cands: []Candidate, plans: []const Plan, name: abi.Name) ?View {
     for (plans) |p| {
         if(!p.manifest.name.eql(name)) continue;
-        const alive = if(p.sid) |sid| host.server_cold.items[@intFromEnum(sid)].alive.load(.acquire) else p.manifest.flags.no_lifecycle;
+        const alive = if(p.sid) |sid| host.isAlive(sid) else p.manifest.flags.no_lifecycle;
         return .{.version = p.manifest.version, .flags = p.manifest.flags, .alive = alive};
     }
     const sid = host.server_ids.get(name.slice()) orelse return null;
     const cold = &host.server_cold.items[@intFromEnum(sid)];
     if(candidateOfRecord(cands, cold.plugin) != null) return null;
-    return .{.version = cold.manifest.version, .flags = cold.manifest.flags, .alive = cold.alive.load(.acquire)};
+    return .{.version = cold.manifest.version, .flags = cold.manifest.flags, .alive = host.isAlive(sid)};
 }
 
 fn checkServerDependencies(host: *Host, cands: []Candidate, plans: []const Plan) abi.Error!void {
     for (plans) |p| {
         errdefer if(!Thread.hasError()) Thread.setError(p.manifest.name.slice());
-        const alive = if(p.sid) |sid| host.server_cold.items[@intFromEnum(sid)].alive.load(.acquire) else p.manifest.flags.no_lifecycle;
+        const alive = if(p.sid) |sid| host.isAlive(sid) else p.manifest.flags.no_lifecycle;
         for (p.manifest.dependencies.items()) |dep| {
             const v = view(host, cands, plans, dep.name) orelse return error.NotFound;
             if(!v.version.satisfies(dep.want)) return error.Version;
@@ -618,7 +618,7 @@ fn migrateState(old: ?*const abi.Struct, old_state: ?*anyopaque, new: ?*const ab
 fn callPatch(host: *Host, sid: abi.ServerId, rt: *const abi.Runtime) ?abi.Outcome {
     const i = @intFromEnum(sid);
     const cold = &host.server_cold.items[i];
-    if(!cold.alive.load(.acquire)) return null;
+    if(!host.isAlive(sid)) return null;
     const f = cold.manifest.patch orelse return null;
     const t = Thread.beginPatch();
     defer Thread.endPatch(t);
