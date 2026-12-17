@@ -64,7 +64,7 @@ pub fn decode(s: *const abi.Struct, args: abi.ArgList, out: []u8) abi.Error!void
 }
 
 fn writeField(f: *const abi.Field, values: []const abi.Scalar, dst: []u8) abi.Error!void {
-    if(f.kind == .@"opaque") return error.Unsupported;
+    if(f.kind == .@"opaque" and f.shape == .@"inline") return error.Unsupported;
 
     switch(f.shape) {
         .pointer => store(?*anyopaque, dst, (try single(values, .ptr)).v.ptr),
@@ -141,20 +141,20 @@ fn single(values: []const abi.Scalar, kind: abi.ValueKind) abi.Error!abi.Scalar 
 // # ENCODE                                                                       # //
 // ################################################################################ //
 
-/// Everything returned lives in `scratch`. OPAQUE fields are skipped.
+/// Everything returned lives in `scratch`. Inline OPAQUE fields are skipped.
 pub fn encode(s: *const abi.Struct, bytes: []const u8, scratch: std.mem.Allocator) abi.Error!abi.ArgList {
     if(bytes.len != s.size) return error.InvalidArg;
 
     const fields = s.fields.items();
     var n: usize = 0;
-    for (fields) |f| {
-        if(f.kind != .@"opaque") n += 1;
+    for (fields) |*f| {
+        if(!hidden(f)) n += 1;
     }
 
     const args = try scratch.alloc(abi.Arg, n);
     var i: usize = 0;
     for (fields) |*f| {
-        if(f.kind == .@"opaque") continue;
+        if(hidden(f)) continue;
         args[i] = .{.path = f.name, .values = .from(try readField(f, bytes[f.offset..], scratch))};
         i += 1;
     }
@@ -247,6 +247,10 @@ fn migrateField(of: *const abi.Field, src: []const u8, nf: *const abi.Field, dst
 // ################################################################################ //
 // # UTILS                                                                        # //
 // ################################################################################ //
+
+fn hidden(f: *const abi.Field) bool {
+    return f.kind == .@"opaque" and f.shape == .@"inline";
+}
 
 fn findField(s: *const abi.Struct, name: abi.Name) ?*const abi.Field {
     for (s.fields.items()) |*f| {
@@ -413,6 +417,41 @@ test "round trip" {
     try decode(&sample, ir, std.mem.asBytes(&dst));
     dst.blob = src.blob;
     try testing.expectEqualSlices(u8, std.mem.asBytes(&src), std.mem.asBytes(&dst));
+}
+
+test "opaque pointers and slices" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const Vec = extern struct { x: f32, y: f32 };
+    const Handles = extern struct { blob: u64 = 0, obj: ?*Vec = null, verts: abi.Slice(Vec) = .empty };
+    const fields = [_]abi.Field{
+        .{.name = .from("blob"), .offset = @offsetOf(Handles, "blob"), .size = 8, .count = 1, .kind = .@"opaque", .shape = .@"inline"},
+        .{.name = .from("obj"), .offset = @offsetOf(Handles, "obj"), .size = @sizeOf(Vec), .count = 1, .kind = .@"opaque", .shape = .pointer},
+        .{.name = .from("verts"), .offset = @offsetOf(Handles, "verts"), .size = @sizeOf(Vec), .count = 1, .kind = .@"opaque", .shape = .slice},
+    };
+    const s: abi.Struct = .{.name = .from("Handles"), .size = @sizeOf(Handles), .alignment = @alignOf(Handles), .fields = .from(&fields)};
+    try validate(&s);
+
+    var vecs = [_]Vec{.{.x = 1, .y = 2}, .{.x = 3, .y = 4}};
+    const args = [_]abi.Arg{
+        sampleArg("obj", &.{.fromPtr(&vecs[0])}),
+        sampleArg("verts", &.{.fromSlice(abi.Slice(Vec).from(&vecs).erase())}),
+    };
+    var h: Handles = .{};
+    try decode(&s, .from(&args), std.mem.asBytes(&h));
+    try testing.expectEqual(&vecs[0], h.obj.?);
+    try testing.expectEqual(@as(u64, 2), h.verts.len);
+    try testing.expectEqual(@as(?[*]Vec, &vecs), h.verts.ptr);
+
+    const blob = [_]abi.Arg{sampleArg("blob", &.{.fromU64(1)})};
+    try testing.expectError(error.Unsupported, decode(&s, .from(&blob), std.mem.asBytes(&h)));
+
+    const list = (try encode(&s, std.mem.asBytes(&h), arena.allocator())).items();
+    try testing.expectEqual(@as(usize, 2), list.len);
+    try testing.expectEqualStrings("obj", list[0].path.slice());
+    try testing.expectEqual(@as(?*anyopaque, &vecs[0]), list[0].values.items()[0].v.ptr);
+    try testing.expectEqual(@as(u64, 2), list[1].values.items()[0].v.slc.len);
 }
 
 test "migrate" {
