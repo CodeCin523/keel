@@ -196,12 +196,14 @@ fn pointer(comptime E: type) Mapping {
 }
 
 fn element(comptime E: type) Mapping {
-    if(@typeInfo(E) != .@"opaque" and E != anyopaque) {
-        if(map(E)) |m| {
-            if(m.shape == .@"inline" and m.kind != .text and m.count == 1) return .{.kind = m.kind, .size = m.size};
-        }
+    switch(@typeInfo(E)) {
+        .@"opaque", .@"fn" => return .{.kind = .@"opaque", .size = 0},
+        else => {},
     }
-    return .{.kind = .uint, .size = 1};
+    if(map(E)) |m| {
+        if(m.shape == .@"inline" and m.kind != .text and m.count == 1) return .{.kind = m.kind, .size = m.size};
+    }
+    return .{.kind = .@"opaque", .size = @sizeOf(E)};
 }
 
 
@@ -233,6 +235,10 @@ const Sample = struct {
     handle: Opaque(std.ArrayList(u8)) = .{.value = .empty},
     label: Text(4) = .{.value = @splat(0)},
     own: Opaque(*const u32) = .{.value = &anchor},
+    verts: abi.ConstSlice(Vec) = .empty,
+    obj: ?*Vec = null,
+    any: ?*anyopaque = null,
+    callback: ?*const fn () void = null,
 };
 
 fn find(fields: []const abi.Field, name: []const u8) abi.Field {
@@ -269,6 +275,14 @@ test "mapping" {
     try testing.expectEqual(@as(u64, @sizeOf(std.ArrayList(u8))), handle.size);
     try testing.expectEqual(abi.FieldKind.text, find(f, "label").kind);
     try testing.expectEqual(abi.FieldKind.@"opaque", find(f, "own").kind);
+
+    const verts = find(f, "verts");
+    try testing.expect(verts.kind == .@"opaque" and verts.shape == .slice and verts.size == @sizeOf(Vec));
+    const obj = find(f, "obj");
+    try testing.expect(obj.kind == .@"opaque" and obj.shape == .pointer and obj.size == @sizeOf(Vec));
+    const any = find(f, "any");
+    try testing.expect(any.kind == .@"opaque" and any.shape == .pointer and any.size == 0);
+    try testing.expectEqual(@as(u64, 0), find(f, "callback").size);
 
     try testing.expect(d.hash != .none);
     try testing.expectEqual(d.hash, abi.StructHash.of(&d.desc));
