@@ -105,6 +105,22 @@ pub fn build(b: *std.Build) void {
     }
     options.addOptionPathDirectory("plugins_dir", plugins.getDirectory());
 
+    for (1..3) |variant| {
+        const c_flags = [_][]const u8{"-std=c11", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"};
+        const lib = b.addLibrary(.{.name = "ccounter", .linkage = .dynamic, .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+        })});
+        lib.root_module.addIncludePath(b.path("include"));
+        lib.root_module.addCSourceFile(.{
+            .file = b.path("examples/cplugin/ccounter.c"),
+            .flags = if(variant == 2) &(c_flags ++ .{"-DCCOUNTER_V2"}) else &c_flags,
+        });
+        const dir = b.addWriteFiles();
+        _ = dir.addCopyFile(lib.getEmittedBin(), b.fmt("ccounter{s}", .{dyn}));
+        options.addOptionPathDirectory(b.fmt("cplugin_v{d}_dir", .{variant}), dir.getDirectory());
+    }
+
     const example_imports: []const std.Build.Module.Import = &.{
         .{.name = "keel", .module = keel},
         .{.name = "keel_host", .module = keel_host},
@@ -130,7 +146,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = example_imports,
     });
-    for ([_]*std.Build.Module{keel, keel_host, example_tests}) |mod| {
+    const abi_h = b.addTranslateC(.{.root_source_file = b.path("include/keel/keel_abi.h"), .target = target, .optimize = optimize});
+    const abi_check = b.createModule(.{
+        .root_source_file = b.path("src/keel/abi_check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{.name = "keel", .module = keel},
+            .{.name = "keel_abi_h", .module = abi_h.createModule()},
+        },
+    });
+    for ([_]*std.Build.Module{keel, keel_host, example_tests, abi_check}) |mod| {
         const tests = b.addTest(.{.root_module = mod});
         test_step.dependOn(&b.addRunArtifact(tests).step);
         check_step.dependOn(&tests.step);

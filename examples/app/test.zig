@@ -451,6 +451,67 @@ test "two plugins can't register the same server" {
     try testing.expectEqualStrings("counter", Host.Thread.lastError());
 }
 
+test "a C plugin" {
+    const Amount = struct { amount: i64 = 1 };
+    const Total = struct { total: i64 = 0 };
+    const Patches = struct { patches: u32 = 0 };
+    const amount = keel.field.Describe(Amount).hash;
+    const total = keel.field.Describe(Total).hash;
+    const user_full: abi.Outcome = @enumFromInt(abi.Outcome.user_base + 1);
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host: Host = undefined;
+    try host.init(testing.allocator, threaded.io(), .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer host.deinit();
+    try host.build(options.plugins_dir);
+    try host.build(options.cplugin_v1_dir);
+    const rt = host.start();
+
+    const sid = try rt.findServer("ccounter");
+    const init = try rt.findAction(sid, "init");
+    const add = try rt.findAction(sid, "add");
+    const relay = try rt.findAction(sid, "relay");
+    var ret: Total = .{};
+
+    try testing.expectEqual(abi.Outcome.not_alive, rt.raw.call_ptr(rt.raw, add, amount, &Amount{.amount = 5}, total, &ret));
+    try testing.expectEqual(abi.Outcome.not_alive, rt.raw.call_lifecycle(rt.raw, init, .none, null, .none, null));
+    try testing.expectEqualStrings("counter", rt.lastError());
+    const counter = try rt.server(Counter);
+    try rt.lifecycle(try rt.action(counter, .init), .{});
+    try testing.expectEqual(abi.Outcome.ok, rt.raw.call_lifecycle(rt.raw, init, .none, null, .none, null));
+
+    try testing.expectEqual(abi.Outcome.ok, rt.raw.call_ptr(rt.raw, add, amount, &Amount{.amount = 5}, total, &ret));
+    try testing.expectEqual(@as(i64, 15), ret.total);
+    try testing.expectEqual(user_full, rt.raw.call_ptr(rt.raw, add, amount, &Amount{.amount = 1000}, total, &ret));
+    try testing.expectEqualStrings("Full", rt.lastError());
+
+    if(comptime Host.build_options.ir) {
+        const m = rt.mark();
+        const three = [_]abi.Arg{.{.path = .from("amount"), .values = .from(&[_]abi.Scalar{.fromI64(3)})}};
+        try testing.expectEqual(@as(i64, 18), (try rt.callIr(add, &three))[0].values.items()[0].v.i);
+        rt.restore(m);
+    }
+
+    try testing.expectEqual(abi.Outcome.ok, rt.raw.call_ptr(rt.raw, relay, amount, &Amount{.amount = 2}, total, &ret));
+    try testing.expectEqual(@as(i64, 12), ret.total);
+    try testing.expectEqual(@as(i64, 12), (try rt.call(try rt.action(counter, .peek), .{})).total);
+    try testing.expectEqual(user_full, rt.raw.call_ptr(rt.raw, relay, amount, &Amount{.amount = 1000}, total, &ret));
+    try testing.expectEqualStrings("Full", rt.lastError());
+
+    if(comptime Host.build_options.hot_reload) {
+        try host.patch(options.cplugin_v2_dir, .fromMilliseconds(1000));
+        var p: Patches = .{};
+        try testing.expectEqual(abi.Outcome.ok, rt.raw.call_ptr(rt.raw, try rt.findAction(sid, "patches"), .none, null, keel.field.Describe(Patches).hash, &p));
+        try testing.expectEqual(@as(u32, 1), p.patches);
+        try testing.expectEqual(abi.Outcome.ok, rt.raw.call_ptr(rt.raw, try rt.findAction(sid, "peek"), .none, null, total, &ret));
+        const before = ret.total;
+        try testing.expectEqual(@as(i64, if(Host.build_options.ir) 18 else 15), before);
+        try testing.expectEqual(abi.Outcome.ok, rt.raw.call_ptr(rt.raw, add, amount, &Amount{.amount = 1}, total, &ret));
+        try testing.expectEqual(before + 2, ret.total);
+    }
+}
+
 test "calls need an alive server" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
