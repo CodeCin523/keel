@@ -57,7 +57,6 @@ pub fn endPatch(t: ?*Thread) void {
 }
 
 pub inline fn enterServer(t: *Thread, server: abi.ServerId, write: bool) Entered {
-    if(comptime !options.thread_safe) return .ok;
     const i = @intFromEnum(server);
     const guard = &t.host.guards[i];
     const h = t.holds[i];
@@ -68,8 +67,10 @@ pub inline fn enterServer(t: *Thread, server: abi.ServerId, write: bool) Entered
         t.holds[i] = h + 1;
     } else {
         if(!guard.self_sync) {
-            const got = if(write) guard.lock.tryLock(t.host.io) else guard.lock.tryLockShared(t.host.io);
-            if(!got and t.waitLock(&guard.lock, write)) entered = .reloaded;
+            if(comptime options.multi_threaded) {
+                const got = if(write) guard.lock.tryLock(t.host.io) else guard.lock.tryLockShared(t.host.io);
+                if(!got and t.waitLock(&guard.lock, write)) entered = .reloaded;
+            }
             t.locks += 1;
         }
         t.holds[i] = if(write) hold_write | 1 else 1;
@@ -112,7 +113,6 @@ pub fn unpark(t: *Thread) void {
 }
 
 pub inline fn leaveServer(t: *Thread, server: abi.ServerId) void {
-    if(comptime !options.thread_safe) return;
     const i = @intFromEnum(server);
     const guard = &t.host.guards[i];
     const h = t.holds[i];
@@ -124,6 +124,7 @@ pub inline fn leaveServer(t: *Thread, server: abi.ServerId) void {
     t.holds[i] = 0;
     if(guard.self_sync) return;
     t.locks -= 1;
+    if(comptime !options.multi_threaded) return;
     if(h & hold_write != 0) guard.lock.unlock(t.host.io) else guard.lock.unlockShared(t.host.io);
 }
 

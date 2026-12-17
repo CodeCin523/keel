@@ -115,6 +115,7 @@ fn threadStart(rt: ?*const abi.Runtime) callconv(.c) abi.Outcome {
     if(safety) {
         if(Thread.local.current != null or Thread.local.patching) return .bad_state;
     }
+    if(comptime !options.multi_threaded) return .unsupported;
 
     _ = host.startThread() catch |e| return .fromError(e);
     return .ok;
@@ -123,7 +124,7 @@ fn threadExit(rt: ?*const abi.Runtime) callconv(.c) abi.Outcome {
     const t = Thread.fromRt(rt) catch |e| return .fromError(e);
     if(safety) {
         if(t == t.host.main) return .bad_state;
-        if(options.thread_safe and !std.mem.allEqual(u16, t.holds, 0)) return .bad_state;
+        if(!std.mem.allEqual(u16, t.holds, 0)) return .bad_state;
     }
 
     t.host.exitThread(t);
@@ -138,13 +139,13 @@ fn safepoint(rt: ?*const abi.Runtime, min_delay_ns: u64) callconv(.c) abi.Outcom
     const host = t.host;
     const delay: std.Io.Duration = .fromNanoseconds(min_delay_ns);
 
-    if(comptime !options.thread_safe or !options.hot_reload) {
-        host.io.sleep(delay, .awake) catch {};
+    if(comptime !options.multi_threaded or !options.hot_reload) {
+        if(min_delay_ns != 0) host.io.sleep(delay, .awake) catch {};
         return .ok;
     }
     t.parked.store(true, .seq_cst);
     if(host.epoch.load(.seq_cst) & 1 != 0) host.drain();
-    host.io.sleep(delay, .awake) catch {};
+    if(min_delay_ns != 0) host.io.sleep(delay, .awake) catch {};
     t.unpark();
     return .ok;
 }
@@ -216,7 +217,7 @@ fn serverLeave(rt: ?*const abi.Runtime, server: abi.ServerId) callconv(.c) abi.O
     const t = Thread.fromRt(rt) catch |e| return .fromError(e);
     if(safety) {
         if(!t.host.validServer(server)) return .invalid_arg;
-        if(options.thread_safe and t.holds[@intFromEnum(server)] == 0) return .bad_state;
+        if(t.holds[@intFromEnum(server)] == 0) return .bad_state;
     }
     t.leaveServer(server);
     return .ok;

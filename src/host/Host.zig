@@ -246,7 +246,7 @@ pub fn fromRt(rt: ?*const abi.Runtime) abi.Error!*Host {
 // ################################################################################ //
 
 pub fn closeGate(host: *Host, timeout: std.Io.Duration) abi.Error!void {
-    if(comptime !build_options.thread_safe) return;
+    if(comptime !build_options.multi_threaded) return;
     _ = host.epoch.fetchAdd(1, .seq_cst);
     const deadline: std.Io.Clock.Timestamp = .fromNow(host.io, .{.raw = timeout, .clock = .awake});
     while(true) {
@@ -268,7 +268,7 @@ pub fn closeGate(host: *Host, timeout: std.Io.Duration) abi.Error!void {
 }
 
 pub fn openGate(host: *Host) void {
-    if(comptime !build_options.thread_safe) return;
+    if(comptime !build_options.multi_threaded) return;
     host.tables.unlock(host.io);
     host.endReload();
 }
@@ -299,7 +299,7 @@ fn othersParked(host: *Host) bool {
 }
 
 pub fn readTables(host: *Host) bool {
-    if(comptime !build_options.thread_safe or !build_options.hot_reload) return false;
+    if(comptime !build_options.multi_threaded or !build_options.hot_reload) return false;
     if(Thread.local.current != null or Thread.local.patching) return false;
     host.tables.lockSharedUncancelable(host.io);
     return true;

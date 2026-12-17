@@ -513,6 +513,29 @@ test "lifecycle dependencies" {
     try testing.expect((try rt.serverInfo(try rt.findServer("forwarder"))).alive);
 }
 
+test "single and multi-threaded builds keep the same rules" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host: Host = undefined;
+    const rt = try start(&host, threaded.io());
+    defer host.deinit();
+
+    const counter = try rt.server(Counter);
+    try rt.lifecycle(try rt.action(counter, .init), .{});
+    const add = try rt.action(counter, .add);
+
+    try rt.enterRead(counter);
+    try testing.expectError(error.Denied, rt.call(add, .{}));
+    if(std.debug.runtime_safety) {
+        try testing.expectError(error.BadState, rt.safepoint(0));
+        try testing.expectError(error.BadState, rt.threadExit());
+    }
+    try rt.leave(counter);
+    if(std.debug.runtime_safety) try testing.expectError(error.BadState, rt.leave(counter));
+    try rt.safepoint(0);
+    try testing.expectEqual(@as(i64, 11), (try rt.call(add, .{})).total);
+}
+
 test "threads" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -542,7 +565,7 @@ const Crowd = struct {
 };
 
 test "patch while threads wait on a server lock" {
-    if(comptime !Host.build_options.hot_reload or !Host.build_options.thread_safe) return error.SkipZigTest;
+    if(comptime !Host.build_options.hot_reload or !Host.build_options.multi_threaded) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -639,6 +662,9 @@ fn workErr(rt: keel.Runtime) ?anyerror {
     const double = rt.action(rt.server(Math) catch |e| return e, .double) catch |e| return e;
     if(std.debug.runtime_safety) {
         if(rt.call(double, .{.v = 1})) |_| return error.Unexpected else |e| if(e != error.BadState) return e;
+    }
+    if(comptime !Host.build_options.multi_threaded) {
+        if(rt.threadStart()) |_| return error.Unexpected else |e| return if(e == error.Unsupported) null else e;
     }
     rt.threadStart() catch |e| return e;
     const v = rt.call(double, .{.v = 2}) catch |e| return e;
