@@ -1,20 +1,25 @@
+const std = @import("std");
 const keel = @import("keel");
 const options = @import("counter_options");
 
 const Counter = @This();
 
+// one image per reload rule the host tests check
+pub const Variant = enum { base, doubled, history, no_take, no_lifecycle, label_u64, pinned, cycle, copycat };
+pub const variant = std.meta.stringToEnum(Variant, options.variant).?;
+
 pub const keel_name = "counter";
-pub const keel_version = keel.Version.init(0, 1, options.variant);
-pub const keel_flags: keel.ServerFlags = .{.pinned = options.variant == 7, .no_lifecycle = options.variant == 5};
+pub const keel_version = keel.Version.init(0, 1, @intFromEnum(variant) + 1);
+pub const keel_flags: keel.ServerFlags = .{.pinned = variant == .pinned, .no_lifecycle = variant == .no_lifecycle};
 pub const keel_errors = .{error.Full, error.Empty};
-pub const keel_actions = if(options.variant == 4) .{
+pub const keel_actions = if(variant == .no_take) .{
     .init = keel.lifecycle(init, .{}),
     .add = keel.action(add, .{}),
     .peek = keel.action(peek, .{}),
     .count = keel.action(count, .{}),
     .patches = keel.action(patches, .{}),
 } else .{
-    .init = if(options.variant == 5) keel.action(init, .{}) else keel.lifecycle(init, .{}),
+    .init = if(variant == .no_lifecycle) keel.action(init, .{}) else keel.lifecycle(init, .{}),
     .add = keel.action(add, .{}),
     .take = keel.action(take, .{}),
     .peek = keel.action(peek, .{}),
@@ -24,9 +29,9 @@ pub const keel_actions = if(options.variant == 4) .{
 pub const keel_patch = patch;
 
 total: i64 = 0,
-label: if(options.variant == 6) u64 else [8:0]u8 = if(options.variant == 6) 0 else @splat(0),
+label: if(variant == .label_u64) u64 else [8:0]u8 = if(variant == .label_u64) 0 else @splat(0),
 patched: u32 = 0,
-history: if(options.variant >= 3) u32 else void = if(options.variant >= 3) 0 else {},
+history: if(variant == .history) u32 else void = if(variant == .history) 0 else {},
 
 pub const Amount = struct { amount: i64 = 1 };
 pub const Total = struct { total: i64 = 0 };
@@ -36,10 +41,10 @@ fn init(c: *Counter) void {
 }
 
 fn add(c: *Counter, args: Amount) error{Full}!Total {
-    const amount = if(options.variant >= 2) args.amount * 2 else args.amount;
+    const amount = if(variant == .doubled or variant == .history) args.amount * 2 else args.amount;
     if(c.total + amount > 100) return error.Full;
     c.total += amount;
-    if(options.variant >= 3) c.history += 1;
+    if(variant == .history) c.history += 1;
     return .{.total = c.total};
 }
 

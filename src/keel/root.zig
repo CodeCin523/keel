@@ -17,6 +17,8 @@ pub const field = @import("field.zig");
 const actions = @import("action.zig");
 pub const action = actions.action;
 pub const lifecycle = actions.lifecycle;
+pub const remote = actions.remote;
+pub const RemoteOptions = actions.RemoteOptions;
 pub const ActionOptions = actions.ActionOptions;
 
 const errors = @import("errors.zig");

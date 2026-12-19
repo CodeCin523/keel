@@ -25,9 +25,27 @@ pub fn lifecycle(comptime f: anytype, comptime options: ActionOptions) type {
     return Action(f, options, true);
 }
 
-fn Action(comptime f: anytype, comptime options: ActionOptions, comptime is_lifecycle: bool) type {
-    const F = @TypeOf(f);
-    if(@typeInfo(F) != .@"fn") @compileError("keel.action expects a function, found `" ++ @typeName(F) ++ "`");
+// an action of a server written in another language, seen from Zig: its signature, no body.
+// `.add = keel.remote(fn (*Counter, Amount) error{Full}!Total, .{})` in a view's keel_actions
+pub const RemoteOptions = struct {
+    lifecycle: bool = false,
+    main_thread: bool = false,
+};
+
+pub fn remote(comptime F: type, comptime options: RemoteOptions) type {
+    const sig = Signature(F, "keel.remote");
+    return struct {
+        pub const keel_action = {};
+        pub const Server = sig.Server;
+        pub const Arg = sig.Arg;
+        pub const Ret = sig.Ret;
+        pub const ErrorSet = sig.ErrorSet;
+        pub const flags: abi.ActionFlags = .{.readonly = sig.readonly, .lifecycle = options.lifecycle, .main_thread = options.main_thread};
+    };
+}
+
+fn Signature(comptime F: type, comptime what: []const u8) type {
+    if(@typeInfo(F) != .@"fn") @compileError(what ++ " expects a function, found `" ++ @typeName(F) ++ "`");
     const info = @typeInfo(F).@"fn";
     if(info.is_generic) @compileError("keel: an action cannot be generic");
 
@@ -38,31 +56,46 @@ fn Action(comptime f: anytype, comptime options: ActionOptions, comptime is_life
     if(self_info != .pointer or self_info.pointer.size != .one)
         @compileError("keel: an action takes `*Server` or `*const Server` first, found `" ++ @typeName(SelfPtr) ++ "`");
 
-    const has_rt = params.len > 1 and params[1].? == Runtime;
-    const arg_index = if(has_rt) 2 else 1;
-    const ArgT: ?type = if(params.len > arg_index) params[arg_index].? else null;
-    if(params.len > arg_index + 1) @compileError("keel: an action takes at most `self`, a `keel.Runtime` and one argument struct");
+    const has_rt_ = params.len > 1 and params[1].? == Runtime;
+    const arg_index_ = if(has_rt_) 2 else 1;
+    const ArgT: ?type = if(params.len > arg_index_) params[arg_index_].? else null;
+    if(params.len > arg_index_ + 1) @compileError("keel: an action takes at most `self`, a `keel.Runtime` and one argument struct");
     if(ArgT) |A| {
         if(!field.isPlainStruct(A)) @compileError("keel: an action argument must be a plain struct, found `" ++ @typeName(A) ++ "`");
     }
 
     const R = info.return_type.?;
-    const ErrorSetT: ?type = if(@typeInfo(R) == .error_union) @typeInfo(R).error_union.error_set else null;
     const Payload = if(@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R;
     const RetT: ?type = if(Payload == void) null else Payload;
     if(RetT) |T| {
         if(!field.isPlainStruct(T)) @compileError("keel: an action returns void or a plain struct, found `" ++ @typeName(T) ++ "`");
     }
 
-    const S = self_info.pointer.child;
+    return struct {
+        pub const Server = self_info.pointer.child;
+        pub const Arg = ArgT;
+        pub const Ret = RetT;
+        pub const ErrorSet: ?type = if(@typeInfo(R) == .error_union) @typeInfo(R).error_union.error_set else null;
+        pub const readonly = self_info.pointer.attrs.@"const";
+        pub const has_rt = has_rt_;
+        pub const arg_index = arg_index_;
+    };
+}
+
+fn Action(comptime f: anytype, comptime options: ActionOptions, comptime is_lifecycle: bool) type {
+    const F = @TypeOf(f);
+    const sig = Signature(F, "keel.action");
+    const S = sig.Server;
+    const has_rt = sig.has_rt;
+    const arg_index = sig.arg_index;
     return struct {
         pub const keel_action = {};
         pub const Server = S;
-        pub const Arg = ArgT;
-        pub const Ret = RetT;
-        pub const ErrorSet = ErrorSetT;
+        pub const Arg = sig.Arg;
+        pub const Ret = sig.Ret;
+        pub const ErrorSet = sig.ErrorSet;
         pub const flags: abi.ActionFlags = .{
-            .readonly = self_info.pointer.attrs.@"const",
+            .readonly = sig.readonly,
             .lifecycle = is_lifecycle,
             .main_thread = options.main_thread,
         };
@@ -114,6 +147,14 @@ const Sample = struct {
         return .{.v = s.n};
     }
 };
+
+test "remote actions carry types only" {
+    const W = remote(fn (*Sample, Sample.Args) Sample.Ret, .{});
+    try testing.expect(W.Server == Sample and W.Arg.? == Sample.Args and W.Ret.? == Sample.Ret and !W.flags.readonly);
+    const F = remote(fn (*const Sample, Sample.Args) error{Missing}!Sample.Ret, .{});
+    try testing.expect(F.flags.readonly and F.ErrorSet.? == error{Missing} and !@hasDecl(F, "shim"));
+    try testing.expect(remote(fn (*Sample) void, .{.lifecycle = true}).flags.lifecycle);
+}
 
 test "action flags and types" {
     const W = action(Sample.write, .{});

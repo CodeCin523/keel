@@ -1,6 +1,6 @@
 #include "keel/keel_abi.h"
 
-#ifdef CCOUNTER_V2
+#ifdef COUNTER_HISTORY
 #  define VARIANT 2
 #else
 #  define VARIANT 1
@@ -22,22 +22,22 @@ typedef struct {
 #if VARIANT >= 2
     uint32_t history;
 #endif
-} CCounter;
+} AbiCounter;
 
 typedef struct { int64_t amount; } Amount;
 typedef struct { int64_t total; } Total;
 typedef struct { uint32_t patches; } Patches;
 
-static const KeelField ccounter_fields[] = {
-    { NAME("total"), offsetof(CCounter, total), sizeof(int64_t), 1, KEEL_FIELD_KIND_SINT, KEEL_FIELD_SHAPE_INLINE },
-    { NAME("label"), offsetof(CCounter, label), 1, 8, KEEL_FIELD_KIND_TEXT, KEEL_FIELD_SHAPE_INLINE },
-    { NAME("patched"), offsetof(CCounter, patched), sizeof(uint32_t), 1, KEEL_FIELD_KIND_UINT, KEEL_FIELD_SHAPE_INLINE },
+static const KeelField abi_counter_fields[] = {
+    { NAME("total"), offsetof(AbiCounter, total), sizeof(int64_t), 1, KEEL_FIELD_KIND_SINT, KEEL_FIELD_SHAPE_INLINE },
+    { NAME("label"), offsetof(AbiCounter, label), 1, 8, KEEL_FIELD_KIND_TEXT, KEEL_FIELD_SHAPE_INLINE },
+    { NAME("patched"), offsetof(AbiCounter, patched), sizeof(uint32_t), 1, KEEL_FIELD_KIND_UINT, KEEL_FIELD_SHAPE_INLINE },
 #if VARIANT >= 2
-    { NAME("history"), offsetof(CCounter, history), sizeof(uint32_t), 1, KEEL_FIELD_KIND_UINT, KEEL_FIELD_SHAPE_INLINE },
+    { NAME("history"), offsetof(AbiCounter, history), sizeof(uint32_t), 1, KEEL_FIELD_KIND_UINT, KEEL_FIELD_SHAPE_INLINE },
 #endif
 };
-static const KeelStruct ccounter_struct = { NAME("CCounter"), sizeof(CCounter), _Alignof(CCounter), ccounter_fields, COUNT(ccounter_fields) };
-static const CCounter ccounter_default = { .total = 0, .label = "c" };
+static const KeelStruct abi_counter_struct = { NAME("AbiCounter"), sizeof(AbiCounter), _Alignof(AbiCounter), abi_counter_fields, COUNT(abi_counter_fields) };
+static const AbiCounter abi_counter_default = { .total = 0, .label = "c" };
 
 static const KeelField amount_fields[] = {
     { NAME("amount"), offsetof(Amount, amount), sizeof(int64_t), 1, KEEL_FIELD_KIND_SINT, KEEL_FIELD_SHAPE_INLINE },
@@ -62,13 +62,13 @@ static const KeelStruct patches_struct = { NAME("Patches"), sizeof(Patches), _Al
 
 static KeelOutcome init(void *state, const KeelRuntime *rt, const void *arg, void *ret) {
     (void)rt; (void)arg; (void)ret;
-    CCounter *c = state;
+    AbiCounter *c = state;
     c->total = 10;
     return KEEL_OUTCOME_OK;
 }
 
 static KeelOutcome add(void *state, const KeelRuntime *rt, const void *arg, void *ret) {
-    CCounter *c = state;
+    AbiCounter *c = state;
     const Amount *a = arg;
     Total *t = ret;
     int64_t amount = VARIANT >= 2 ? a->amount * 2 : a->amount;
@@ -86,7 +86,7 @@ static KeelOutcome add(void *state, const KeelRuntime *rt, const void *arg, void
 
 static KeelOutcome peek(void *state, const KeelRuntime *rt, const void *arg, void *ret) {
     (void)rt; (void)arg;
-    const CCounter *c = state;
+    const AbiCounter *c = state;
     Total *t = ret;
     t->total = c->total;
     return KEEL_OUTCOME_OK;
@@ -94,7 +94,7 @@ static KeelOutcome peek(void *state, const KeelRuntime *rt, const void *arg, voi
 
 static KeelOutcome patches(void *state, const KeelRuntime *rt, const void *arg, void *ret) {
     (void)rt; (void)arg;
-    const CCounter *c = state;
+    const AbiCounter *c = state;
     Patches *p = ret;
     p->patches = c->patched;
     return KEEL_OUTCOME_OK;
@@ -118,7 +118,7 @@ static KeelOutcome relay(void *state, const KeelRuntime *rt, const void *arg, vo
 
 static KeelOutcome patch(void *state, const KeelRuntime *rt) {
     (void)rt;
-    CCounter *c = state;
+    AbiCounter *c = state;
     c->patched += 1;
     return KEEL_OUTCOME_OK;
 }
@@ -138,7 +138,7 @@ static void deinit(void *state, const KeelRuntime *rt) {
 /* # PLUGIN                                                                       # */
 /* ################################################################################ */
 
-static const KeelActionManifest ccounter_actions[] = {
+static const KeelActionManifest abi_counter_actions[] = {
     { NAME("init"), KEEL_ACTION_FLAG_LIFECYCLE, NULL, NULL, NULL, init },
     { NAME("add"), 0, &amount_struct, &amount_default, &total_struct, add },
     { NAME("peek"), KEEL_ACTION_FLAG_READONLY, NULL, NULL, &total_struct, peek },
@@ -146,19 +146,19 @@ static const KeelActionManifest ccounter_actions[] = {
     { NAME("relay"), KEEL_ACTION_FLAG_READONLY, &amount_struct, &amount_default, &total_struct, relay },
 };
 
-static const KeelDependency ccounter_dependencies[] = {
+static const KeelDependency abi_counter_dependencies[] = {
     { NAME("counter"), KEEL_MAKE_VERSION(0, 1, 0) },
 };
 
-static const KeelServerManifest ccounter = {
-    NAME("ccounter"), KEEL_MAKE_VERSION(0, 1, VARIANT), 0,
-    &ccounter_struct, &ccounter_default, deinit, patch,
-    ccounter_actions, COUNT(ccounter_actions),
-    ccounter_dependencies, COUNT(ccounter_dependencies),
+static const KeelServerManifest abi_counter = {
+    NAME("abi_counter"), KEEL_MAKE_VERSION(0, 1, VARIANT), 0,
+    &abi_counter_struct, &abi_counter_default, deinit, patch,
+    abi_counter_actions, COUNT(abi_counter_actions),
+    abi_counter_dependencies, COUNT(abi_counter_dependencies),
 };
 
-KEEL_EXPORT const KeelPluginManifest keel_plugin = { KEEL_ABI_VERSION, NAME("ccounter"), KEEL_MAKE_VERSION(0, 1, VARIANT), NULL, 0 };
+KEEL_EXPORT const KeelPluginManifest keel_plugin = { KEEL_ABI_VERSION, NAME("abi_counter"), KEEL_MAKE_VERSION(0, 1, VARIANT), NULL, 0 };
 
 KEEL_EXPORT KeelOutcome keel_build(const KeelBuilder *b) {
-    return b->register_server(b, &ccounter);
+    return b->register_server(b, &abi_counter);
 }

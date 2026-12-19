@@ -5,6 +5,8 @@
     .paths = .{
         "src",
         "include",
+        "examples",
+        "tests",
         "build.zig",
         "build.zig.zon"},
     .fingerprint = 0xdff1144414c852a9,

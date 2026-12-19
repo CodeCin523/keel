@@ -58,7 +58,7 @@ fn actionsOf(comptime S: type) @TypeOf(@field(S, names.actions)) {
     for (info.@"struct".field_names) |name| {
         const A = @field(value, name);
         if(@TypeOf(A) != type or !actions_.isAction(A))
-            @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` must be built with keel.action or keel.lifecycle");
+            @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` must be built with keel.action, keel.lifecycle or keel.remote");
         if(A.Server != S)
             @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` takes `" ++ @typeName(A.Server) ++ "` as self");
     }
@@ -133,6 +133,7 @@ pub fn Server(comptime S: type) type {
             var out: [action_names.len]abi.ActionManifest = undefined;
             for (action_names, 0..) |name, i| {
                 const A = @field(D.actions, name);
+                if(!@hasDecl(A, "shim")) @compileError("keel: action `" ++ name ++ "` of `" ++ @typeName(S) ++ "` is a keel.remote, a view can't be exported");
                 out[i] = .{
                     .name = .from(name),
                     .flags = A.flags,

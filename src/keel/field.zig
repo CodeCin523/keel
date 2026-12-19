@@ -17,6 +17,14 @@ pub const Desc = struct {
 const names = decls.field;
 
 pub fn Field(comptime T: type, comptime desc: Desc) type {
+    if(isExtern(T)) return extern struct {
+        pub const keel_field_kind = desc.kind;
+        pub const keel_field_shape = desc.shape;
+        pub const keel_field_size = desc.size;
+        pub const keel_field_count = desc.count;
+
+        value: T,
+    };
     return struct {
         pub const keel_field_kind = desc.kind;
         pub const keel_field_shape = desc.shape;
@@ -24,6 +32,19 @@ pub fn Field(comptime T: type, comptime desc: Desc) type {
         pub const keel_field_count = desc.count;
 
         value: T,
+    };
+}
+
+fn isExtern(comptime T: type) bool {
+    return switch(@typeInfo(T)) {
+        .bool, .float => true,
+        .int => |i| i.bits == 8 or i.bits == 16 or i.bits == 32 or i.bits == 64,
+        .pointer => |p| p.size != .slice,
+        .optional => |o| @typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size != .slice,
+        .array => |a| isExtern(a.child),
+        .@"struct" => |s| s.layout != .auto,
+        .@"enum" => |e| isExtern(e.tag_type),
+        else => false,
     };
 }
 
