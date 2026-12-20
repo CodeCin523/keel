@@ -183,6 +183,11 @@ pub fn setError(msg: []const u8) void {
     local.error_len = @intCast(len);
 }
 
+// "a: b", e.g. a library and why it can't load
+pub fn setErrorPair(a: []const u8, b: []const u8) void {
+    local.error_len = @intCast(appendError(appendError(0, a, ": "), b, ""));
+}
+
 pub fn setCycle(names: []const abi.Name) void {
     var len: usize = 0;
     for (names) |n| len = appendError(len, n.slice(), " -> ");

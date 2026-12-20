@@ -4,6 +4,7 @@ const keel = @import("keel");
 const abi = keel.abi;
 const ir = @import("ir.zig");
 const builder = @import("builder.zig");
+const DynLib = @import("DynLib.zig");
 const Host = @import("Host.zig");
 const Thread = Host.Thread;
 const options = Host.build_options;
@@ -16,7 +17,7 @@ const ActionCold = Host.ActionCold;
 const ServerHot = Host.ServerHot;
 
 const Candidate = struct {
-    lib: std.DynLib,
+    lib: DynLib,
     manifest: *const abi.PluginManifest,
     build: abi.BuildFn,
     record: Library,
@@ -96,26 +97,55 @@ pub fn load(host: *Host, dir_path: []const u8, timeout: std.Io.Duration) !void {
     committed = true;
 }
 
+// a library of the directory, read before any of its code runs
+const File = struct {
+    name: []const u8,
+    bytes: []const u8,
+    needs: DynLib.Needs,
+};
+
 fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !void {
     var dir = try std.Io.Dir.cwd().openDir(host.io, dir_path, .{.iterate = true});
     defer dir.close(host.io);
+
+    var files: std.ArrayList(File) = .empty;
+    defer {
+        for (files.items) |*f| {
+            host.gpa.free(f.name);
+            host.gpa.free(f.bytes);
+            f.needs.deinit(host.gpa);
+        }
+        files.deinit(host.gpa);
+    }
     var it = dir.iterate();
     while(try it.next(host.io)) |entry| {
         if(!isLibrary(entry)) continue;
         errdefer if(!Thread.hasError()) Thread.setError(entry.name);
+        try files.ensureUnusedCapacity(host.gpa, 1);
+        const name = try host.gpa.dupe(u8, entry.name);
+        errdefer host.gpa.free(name);
+        const bytes = try dir.readFileAlloc(host.io, entry.name, host.gpa, .unlimited);
+        errdefer host.gpa.free(bytes);
+        const needs = DynLib.needs(host.gpa, bytes) catch |e| return if(e == error.BadFormat) error.InvalidArg else e;
+        files.appendAssumeCapacity(.{.name = name, .bytes = bytes, .needs = needs});
+    }
 
-        const bytes = if(comptime options.hot_reload) try dir.readFileAlloc(host.io, entry.name, host.gpa, .unlimited) else &.{};
-        defer if(comptime options.hot_reload) host.gpa.free(bytes);
-        const hash = if(comptime options.hot_reload) std.hash.Wyhash.hash(0, bytes) else 0;
+    for (files.items, 0..) |f, fi| {
+        errdefer if(!Thread.hasError()) Thread.setError(f.name);
+        try checkNeeds(host, files.items, fi);
+        const hash = if(comptime options.hot_reload) std.hash.Wyhash.hash(0, f.bytes) else 0;
         if(comptime options.hot_reload) {
             if(isLoaded(host, hash)) continue;
         }
 
-        const path = if(comptime options.hot_reload) try copyLibrary(host, dir, dir_path, entry.name, bytes) else try std.fs.path.join(host.gpa, &.{dir_path, entry.name});
+        const path = if(comptime options.hot_reload) try copyLibrary(host, dir, dir_path, f.name, f.bytes) else try std.fs.path.join(host.gpa, &.{dir_path, f.name});
         var owned = false;
         defer if(!owned) host.gpa.free(path);
         errdefer if(comptime options.hot_reload) std.Io.Dir.cwd().deleteFile(host.io, path) catch {};
-        var lib = try std.DynLib.open(path);
+        var lib = DynLib.open(path) catch |e| {
+            Thread.setErrorPair(f.name, DynLib.failure());
+            return e;
+        };
         errdefer lib.close();
         const m = lib.lookup(*const abi.PluginManifest, abi.export_symbol_plugin) orelse return error.MissingSymbol;
         const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
@@ -129,11 +159,14 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
         const a = host.arena.allocator();
         const deps = try a.dupe(abi.Dependency, m.dependencies.items());
         for (deps) |*d| d.name = try builder.copyName(a, d.name);
+        const files_of = try a.alloc([]const u8, if(f.needs.name != null) 2 else 1);
+        files_of[0] = try a.dupe(u8, f.name);
+        if(f.needs.name) |own| files_of[1] = try a.dupe(u8, std.fs.path.basename(own));
         try cands.append(host.gpa, .{
             .lib = lib,
             .manifest = m,
             .build = build_fn,
-            .record = .{.hash = hash, .plugin = try builder.copyName(a, m.name), .version = m.version, .dependencies = deps},
+            .record = .{.hash = hash, .plugin = try builder.copyName(a, m.name), .version = m.version, .dependencies = deps, .files = files_of},
             .copy = if(comptime options.hot_reload) path else &.{},
             .existing = existing,
             .hooked = false,
@@ -141,6 +174,35 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
         });
         owned = options.hot_reload;
     }
+}
+
+// A plugin never links another: calls between plugins go through keel, and a plugin loaded as a
+// dependency would run outside keel and never reload. The load-time side of the CMake rule
+// (plugins are MODULE libraries), for libraries built any other way.
+fn checkNeeds(host: *Host, files: []const File, at: usize) abi.Error!void {
+    for (files[at].needs.libraries) |need| {
+        const base = std.fs.path.basename(need);
+        for (files, 0..) |o, i| {
+            if(i == at) continue;
+            const own = if(o.needs.name) |n| std.fs.path.basename(n) else "";
+            if(eqlName(base, o.name) or eqlName(base, own)) return refuse(files[at].name, need);
+        }
+        for (host.records.items) |r| {
+            for (r.files) |file| {
+                if(eqlName(base, file)) return refuse(files[at].name, need);
+            }
+        }
+    }
+}
+
+fn refuse(file: []const u8, need: []const u8) abi.Error {
+    Thread.setErrorPair(file, need);
+    return error.Denied;
+}
+
+// file names compare without case on Windows, as its loader does
+fn eqlName(a: []const u8, b: []const u8) bool {
+    return if(builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
 fn copyLibrary(host: *Host, dir: std.Io.Dir, dir_path: []const u8, file: []const u8, bytes: []const u8) ![]u8 {

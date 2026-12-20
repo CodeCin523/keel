@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
     cmakeRuns(ctx, scene);
     refusals(ctx);
     standards(ctx);
+    otherSystems(ctx);
 }
 
 
@@ -31,6 +32,7 @@ const Ctx = struct {
     optimize: std.builtin.OptimizeMode,
     keel: *std.Build.Module,
     keel_host: *std.Build.Module,
+    host_options: *std.Build.Step.Options,
     test_step: *std.Build.Step,
     check_step: *std.Build.Step,
 
@@ -78,6 +80,7 @@ const Ctx = struct {
             .optimize = optimize,
             .keel = keel,
             .keel_host = keel_host,
+            .host_options = host_options,
             .test_step = b.step("test", "Run every keel test"),
             .check_step = b.step("check", "Compile the keel tests without running them"),
         };
@@ -94,8 +97,12 @@ const Ctx = struct {
     }
 
     fn cPlugin(ctx: Ctx, name: []const u8, src: []const u8, flags: []const []const u8) *std.Build.Step.Compile {
+        return ctx.cPluginFor(ctx.target, name, src, flags);
+    }
+
+    fn cPluginFor(ctx: Ctx, target: std.Build.ResolvedTarget, name: []const u8, src: []const u8, flags: []const []const u8) *std.Build.Step.Compile {
         const lib = ctx.b.addLibrary(.{.name = name, .linkage = .dynamic, .root_module = ctx.b.createModule(.{
-            .target = ctx.target,
+            .target = target,
             .optimize = ctx.optimize,
             .link_libc = true,
             .link_libcpp = std.mem.endsWith(u8, src, ".cpp"),
@@ -272,6 +279,27 @@ fn cFixtures(ctx: Ctx, options: *std.Build.Step.Options) void {
         const history = ctx.cPlugin(f[0], f[1], ctx.concat(f[2], &.{"-DCOUNTER_HISTORY"}));
         options.addOptionPathDirectory(b.fmt("{s}_history_dir", .{f[0]}), ctx.dirOf(history, f[0]));
     }
+    // linked_user links linked_base: refused before it runs
+    const linked_base = ctx.cPlugin("linked_base", "tests/fixtures/abi/linked.c", &c_flags);
+    const linked_user = ctx.cPlugin("linked_user", "tests/fixtures/abi/linked.c", ctx.concat(&c_flags, &.{"-DLINKED_USER"}));
+    linked_user.root_module.linkLibrary(linked_base);
+    const linked = b.addWriteFiles();
+    _ = linked.addCopyFile(linked_base.getEmittedBin(), ctx.libName("linked_base"));
+    _ = linked.addCopyFile(linked_user.getEmittedBin(), ctx.libName("linked_user"));
+    options.addOptionPathDirectory("linked_dir", linked.getDirectory());
+    options.addOptionPathDirectory("linked_base_dir", ctx.dirOf(linked_base, "linked_base"));
+    options.addOptionPathDirectory("linked_user_dir", ctx.dirOf(linked_user, "linked_user"));
+
+    // one library per file format, whatever the host, for DynLib.needs
+    for ([_]struct { []const u8, []const u8 }{
+        .{"needs_elf", "x86_64-linux-gnu"},
+        .{"needs_pe", "x86_64-windows-gnu"},
+        .{"needs_macho", "aarch64-macos"},
+    }) |f| {
+        const target = b.resolveTargetQuery(std.Target.Query.parse(.{.arch_os_abi = f[1]}) catch unreachable);
+        options.addOptionPath(f[0], ctx.cPluginFor(target, "logger", "examples/c/logger/logger.c", &c_flags).getEmittedBin());
+    }
+
     // the hud sees the counter's header, as `PLUGINS cpp_counter` does in tests/cmake
     const hud = ctx.cPlugin("cpp_hud", "tests/fixtures/cpp/hud.cpp", &cpp_flags);
     hud.root_module.addIncludePath(b.path("tests/fixtures/cpp"));
@@ -443,5 +471,44 @@ fn standards(ctx: Ctx) void {
         obj.root_module.addCSourceFile(.{.file = m[0], .flags = &.{m[1], "-Wall", "-Wextra", "-Wmissing-braces", "-Werror", "-fno-exceptions"}});
         ctx.test_step.dependOn(&obj.step);
         ctx.check_step.dependOn(&obj.step);
+    }
+}
+
+// ######################################## //
+// # OTHER SYSTEMS                          # //
+// ######################################## //
+
+// the host and the example app compiled, not run, for the systems this machine can't run: the
+// library wrapper's other backends (LoadLibraryExW, dlopen on macOS) at least compile
+fn otherSystems(ctx: Ctx) void {
+    const b = ctx.b;
+    for ([_][]const u8{"x86_64-windows", "aarch64-macos"}) |triple| {
+        const target = b.resolveTargetQuery(std.Target.Query.parse(.{.arch_os_abi = triple}) catch unreachable);
+        const keel = b.createModule(.{.root_source_file = b.path("src/keel/root.zig"), .target = target, .optimize = ctx.optimize});
+        const keel_host = b.createModule(.{
+            .root_source_file = b.path("src/host/root.zig"),
+            .target = target,
+            .optimize = ctx.optimize,
+            .link_libc = true,
+            .imports = &.{.{.name = "keel", .module = keel}},
+        });
+        keel_host.addOptions("keel_host_options", ctx.host_options);
+        const with_keel: []const std.Build.Module.Import = &.{.{.name = "keel", .module = keel}};
+        const app = b.addExecutable(.{.name = "example", .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/app/main.zig"),
+            .target = target,
+            .optimize = ctx.optimize,
+            .imports = &.{
+                .{.name = "keel", .module = keel},
+                .{.name = "keel_host", .module = keel_host},
+                .{.name = "clock", .module = b.createModule(.{.root_source_file = b.path("examples/zig/clock/Clock.zig"), .target = target, .optimize = ctx.optimize, .imports = with_keel})},
+                .{.name = "game", .module = b.createModule(.{.root_source_file = b.path("examples/zig/game/Game.zig"), .target = target, .optimize = ctx.optimize, .imports = with_keel})},
+            },
+        })});
+        const host_tests = b.addTest(.{.root_module = keel_host});
+        for ([_]*std.Build.Step{&app.step, &host_tests.step}) |step| {
+            ctx.test_step.dependOn(step);
+            ctx.check_step.dependOn(step);
+        }
     }
 }

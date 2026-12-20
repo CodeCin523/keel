@@ -2,6 +2,7 @@ const std = @import("std");
 const keel = @import("keel");
 const abi = keel.abi;
 const load = @import("load.zig");
+const DynLib = @import("DynLib.zig");
 const builder_ = @import("builder.zig");
 const runtime_ = @import("runtime.zig");
 
@@ -62,6 +63,8 @@ pub const Library = struct {
     plugin: abi.Name,
     version: abi.Version,
     dependencies: []const abi.Dependency,
+    // its file name, and its own name if it has one (soname, install name, export name)
+    files: []const []const u8,
 };
 
 pub const Retired = struct {
@@ -103,7 +106,7 @@ live_threads: if(safety) u32 else void,
 
 state: State,
 builder: abi.Builder,
-libraries: std.ArrayList(std.DynLib),
+libraries: std.ArrayList(DynLib),
 records: std.ArrayList(Library),
 patch_dirs: std.ArrayList([]const u8),
 retired: std.ArrayList(Retired),

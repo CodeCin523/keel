@@ -9,10 +9,10 @@ const Game = @import("game");
 //   zig build run-example                   runs until stopped
 //   zig build run-example -- 600            runs 600 frames
 pub fn main(init: std.process.Init) !void {
-    var args = init.minimal.args.iterate();
-    _ = args.skip();
-    const dir = args.next() orelse return error.MissingPluginDir;
-    const frames: ?u64 = if(args.next()) |n| try std.fmt.parseInt(u64, n, 10) else null;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if(args.len < 2) return error.MissingPluginDir;
+    const dir = args[1];
+    const frames: ?u64 = if(args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else null;
 
     var host: Host = undefined;
     try host.init(init.gpa, init.io, .{});

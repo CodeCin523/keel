@@ -2,6 +2,7 @@ const std = @import("std");
 const keel = @import("keel");
 const abi = keel.abi;
 const Host = @import("keel_host").Host;
+const DynLib = @import("keel_host").DynLib;
 const Counter = @import("counter");
 const Forwarder = @import("forwarder");
 const Math = @import("math");
@@ -440,6 +441,46 @@ test "two plugins can't register the same server" {
     try host.build(options.zig_dir);
     try testing.expectError(error.Duplicate, host.build(dir));
     try testing.expectEqualStrings("counter", Host.Thread.lastError());
+}
+
+test "a plugin can't need another plugin's library" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+
+    var together: Host = undefined;
+    try together.init(testing.allocator, threaded.io(), .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    try testing.expectError(error.Denied, together.build(options.linked_dir));
+    try testing.expectEqualStrings("linked_user" ++ lib ++ ": liblinked_base" ++ lib, Host.Thread.lastError());
+    together.deinit();
+
+    // linked_base loaded earlier, from another directory
+    var apart: Host = undefined;
+    try apart.init(testing.allocator, threaded.io(), .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer apart.deinit();
+    try apart.build(options.linked_base_dir);
+    try testing.expectError(error.Denied, apart.build(options.linked_user_dir));
+    try testing.expectEqualStrings("linked_user" ++ lib ++ ": liblinked_base" ++ lib, Host.Thread.lastError());
+}
+
+test "needs reads ELF, PE and Mach-O" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]struct { []const u8, DynLib.Format, []const u8, []const u8 }{
+        .{options.needs_elf, .elf, "liblogger.so", "libc.so.6"},
+        .{options.needs_pe, .pe, "logger.dll", "KERNEL32.dll"},
+        .{options.needs_macho, .macho, "liblogger.dylib", "/usr/lib/libSystem.B.dylib"},
+    }) |c| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, c[0], testing.allocator, .unlimited);
+        defer testing.allocator.free(bytes);
+        var needs = try DynLib.needs(testing.allocator, bytes);
+        defer needs.deinit(testing.allocator);
+        try testing.expectEqual(c[1], needs.format);
+        try testing.expectEqualStrings(c[2], std.fs.path.basename(needs.name.?));
+        for (needs.libraries) |l| {
+            if(std.mem.eql(u8, l, c[3])) break;
+        } else return error.TestExpectedEqual;
+    }
 }
 
 test "calls need an alive server" {
