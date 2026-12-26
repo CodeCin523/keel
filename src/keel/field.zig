@@ -12,6 +12,8 @@ pub const Desc = struct {
     shape: abi.FieldShape = .@"inline",
     size: u64,
     count: u64 = 1,
+    alignment: ?u29 = null,
+    as: ?type = null,
 };
 
 const names = decls.field;
@@ -23,7 +25,12 @@ pub fn Field(comptime T: type, comptime desc: Desc) type {
         pub const keel_field_size = desc.size;
         pub const keel_field_count = desc.count;
 
-        value: T,
+        value: T align(desc.alignment orelse @alignOf(T)),
+
+        // Const follows the state it came from: read-only through `Runtime.read`, writable through `Runtime.write` or a `*Self`.
+        pub fn get(f: anytype) Ptr(@TypeOf(f), desc.as orelse T) {
+            return @ptrCast(@alignCast(&f.value));
+        }
     };
     return struct {
         pub const keel_field_kind = desc.kind;
@@ -31,8 +38,19 @@ pub fn Field(comptime T: type, comptime desc: Desc) type {
         pub const keel_field_size = desc.size;
         pub const keel_field_count = desc.count;
 
-        value: T,
+        value: T align(desc.alignment orelse @alignOf(T)),
+
+        pub fn get(f: anytype) Ptr(@TypeOf(f), desc.as orelse T) {
+            return @ptrCast(@alignCast(&f.value));
+        }
     };
+}
+
+fn Ptr(comptime P: type, comptime V: type) type {
+    const info = @typeInfo(P);
+    if(info != .pointer or info.pointer.size != .one)
+        @compileError("keel: call `get` on a field, as `state.name.get()`, not on `" ++ @typeName(P) ++ "`");
+    return if(info.pointer.attrs.@"const") *const V else *V;
 }
 
 fn isExtern(comptime T: type) bool {
@@ -49,7 +67,8 @@ fn isExtern(comptime T: type) bool {
 }
 
 pub fn Opaque(comptime T: type) type {
-    return Field(T, .{.kind = .@"opaque", .size = @sizeOf(T)});
+    if(isExtern(T)) return Field(T, .{.kind = .@"opaque", .size = @sizeOf(T)});
+    return Field([@sizeOf(T)]u8, .{.kind = .@"opaque", .size = @sizeOf(T), .alignment = @alignOf(T), .as = T});
 }
 pub fn isExplicit(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, names.kind);
@@ -64,8 +83,10 @@ pub fn isPlainStruct(comptime T: type) bool {
 pub fn Bytes(comptime n: usize) type {
     return Field([n]u8, .{.kind = .uint, .size = 1, .count = n});
 }
+// `n` bytes, the last of them the terminator, so a C mirror writes `char[n]`
 pub fn Text(comptime n: usize) type {
-    return Field([n]u8, .{.kind = .text, .size = 1, .count = n});
+    if(n == 0) @compileError("keel: a text field needs room for its terminator, the smallest is Text(1)");
+    return Field([n - 1:0]u8, .{.kind = .text, .size = 1, .count = n});
 }
 
 
@@ -203,7 +224,8 @@ fn array(comptime a: std.builtin.Type.Array) ?Mapping {
     if(a.len == 0) return null;
     if(a.child == u8) {
         if(a.sentinel()) |s| {
-            if(s == 0) return .{.kind = .text, .size = 1, .count = a.len};
+            // the terminator counts: `[8:0]u8` occupies nine bytes and a C mirror writes `char[9]`
+            if(s == 0) return .{.kind = .text, .size = 1, .count = a.len + 1};
         } else return .{.kind = .uint, .size = 1, .count = a.len};
     }
     const e = map(a.child) orelse return null;
@@ -253,7 +275,7 @@ const Sample = struct {
     target: ?*u32 = null,
     view: abi.Name = .empty,
     items: abi.ConstSlice(u64) = .empty,
-    handle: Opaque(std.ArrayList(u8)) = .{.value = .empty},
+    handle: Opaque(std.ArrayList(u8)) = .{.value = @splat(0)},
     label: Text(4) = .{.value = @splat(0)},
     own: Opaque(*const u32) = .{.value = &anchor},
     verts: abi.ConstSlice(Vec) = .empty,
@@ -279,7 +301,9 @@ test "mapping" {
 
     const name = find(f, "name");
     try testing.expectEqual(abi.FieldKind.text, name.kind);
-    try testing.expectEqual(@as(u64, 8), name.count);
+    // the terminator is described, so the footprint is the storage
+    try testing.expectEqual(@as(u64, 9), name.count);
+    try testing.expectEqual(@as(u64, @sizeOf([8:0]u8)), name.footprint().?);
     try testing.expectEqual(abi.FieldKind.uint, find(f, "raw").kind);
     try testing.expectEqual(@as(u64, 6), find(f, "grid").count);
 
@@ -308,4 +332,32 @@ test "mapping" {
     try testing.expect(d.hash != .none);
     try testing.expectEqual(d.hash, abi.StructHash.of(&d.desc));
     try testing.expectEqual(@as(u32, 0), d.default.count);
+}
+
+test "an opaque field keeps its type's alignment and hands the type back" {
+    try testing.expectEqual(@alignOf(std.ArrayList(u8)), @alignOf(Opaque(std.ArrayList(u8))));
+    try testing.expectEqual(@sizeOf(std.ArrayList(u8)), @sizeOf(Opaque(std.ArrayList(u8))));
+
+    var s: Sample = .{};
+    try s.handle.get().append(testing.allocator, 7);
+    defer s.handle.get().deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), s.handle.get().items.len);
+    // a type with a C layout is kept as itself, so `get` is just a typed pointer to `value`
+    try testing.expectEqual(&s.flags.value, s.flags.get());
+
+    // const follows the state: what `Runtime.read` hands out cannot be written through
+    const ro: *const Sample = &s;
+    try testing.expectEqual(*const std.ArrayList(u8), @TypeOf(ro.handle.get()));
+    try testing.expectEqual(*std.ArrayList(u8), @TypeOf(s.handle.get()));
+    try testing.expectEqual(@as(usize, 1), ro.handle.get().items.len);
+}
+
+test "an optional pointer to a type with no C layout is describable" {
+    const Private = struct { lock: u64 = 0, list: std.ArrayList(u8) = .empty };
+    const State = extern struct { count: u32 = 0, inner: ?*Private = null };
+
+    const inner = find(Describe(State).fields, "inner");
+    try testing.expectEqual(abi.FieldShape.pointer, inner.shape);
+    try testing.expectEqual(abi.FieldKind.@"opaque", inner.kind);
+    try testing.expectEqual(@as(u64, @sizeOf(Private)), inner.size);
 }

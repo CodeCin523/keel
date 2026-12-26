@@ -130,6 +130,57 @@ test "call errors follow the action signature" {
     try testing.expect(hasError(@TypeOf(rt.call(peek, .{})), "TypeMismatch"));
 }
 
+// the counter as a plugin built before `Amount` grew a field still sees it: same name, same action, an argument two sides no longer agree on
+const Stale = struct {
+    pub const keel_name = "counter";
+    pub const keel_version = keel.Version.init(0, 1, 0);
+    pub const keel_errors = .{error.Full};
+    pub const keel_actions = .{
+        .add = keel.remote(fn (*Stale, Amount) error{Full}!Total, .{}),
+        .peek = keel.remote(fn (*const Stale) Total, .{}),
+    };
+
+    pub const Amount = extern struct { amount: i64 = 1, scale: i64 = 1 };
+    pub const Total = extern struct { total: i64 = 0 };
+};
+
+// the same, one version later: the argument agrees again, the return is what grew
+const Grown = struct {
+    pub const keel_name = "counter";
+    pub const keel_version = keel.Version.init(0, 1, 0);
+    pub const keel_actions = .{.peek = keel.remote(fn (*const Grown) Total, .{})};
+
+    pub const Total = extern struct { total: i64 = 0, peeks: u64 = 0 };
+};
+
+test "a type mismatch names the side, both structs and both sizes" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host: Host = undefined;
+    const rt = try start(&host, threaded.io());
+    defer host.deinit();
+
+    const stale = try rt.server(Stale);
+    try testing.expectError(error.TypeMismatch, rt.action(stale, .add));
+
+    var expected: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected,
+        "add: arg is {s} of {d} bytes in the caller, {s} of {d} bytes in the server",
+        .{@typeName(Stale.Amount), @sizeOf(Stale.Amount), @typeName(Counter.Amount), @sizeOf(Counter.Amount)}),
+        rt.lastError());
+
+    // `peek` takes nothing and returns the same thing on both sides, so it still resolves
+    _ = try rt.action(stale, .peek);
+
+    // the return side, reported on an action that takes no argument at all
+    const grown = try rt.server(Grown);
+    try testing.expectError(error.TypeMismatch, rt.action(grown, .peek));
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected,
+        "peek: ret is {s} of {d} bytes in the caller, {s} of {d} bytes in the server",
+        .{@typeName(Grown.Total), @sizeOf(Grown.Total), @typeName(Counter.Total), @sizeOf(Counter.Total)}),
+        rt.lastError());
+}
+
 test "dynamic path" {
     if(comptime !Host.build_options.ir) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});

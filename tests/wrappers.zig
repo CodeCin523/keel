@@ -112,7 +112,7 @@ fn expectSameStruct(want: *const abi.Struct, have: *const abi.Struct) !void {
 fn expectMirror(rt: keel.Runtime, mirror: abi.ActionId) !void {
     const mapped = keel.field.Describe(Mapped).hash;
     var x: u32 = 7;
-    const in: Mapped = .{.flag = true, .big = 41, .name = .{.value = "mirror\x00\x00".*}, .target = &x};
+    const in: Mapped = .{.flag = true, .big = 41, .name = .{.value = "mirror\x00".*}, .target = &x};
     var out: Mapped = .{};
     try testing.expectEqual(abi.Outcome.ok, rt.raw.call_ptr(rt.raw, mirror, mapped, &in, mapped, &out));
     try testing.expect(out.flag);

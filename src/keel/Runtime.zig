@@ -71,8 +71,20 @@ pub fn action(rt: Rt, sid: anytype, comptime name: anytype) abi.Error!Aid(Action
     var arg: ?*const abi.Struct = null;
     var ret: ?*const abi.Struct = null;
     try rt.raw.action_info(rt.raw, aid, &arg, &ret, null).check();
-    if(abi.StructHash.of(arg) != argHash(A) or abi.StructHash.of(ret) != retHash(A)) return error.TypeMismatch;
+    if(abi.StructHash.of(arg) != argHash(A)) return rt.mismatch(@tagName(name), "arg", A.Arg, arg);
+    if(abi.StructHash.of(ret) != retHash(A)) return rt.mismatch(@tagName(name), "ret", A.Ret, ret);
     return .{.id = aid};
+}
+
+fn mismatch(rt: Rt, comptime name: []const u8, comptime side: []const u8, comptime Mine: ?type, theirs: ?*const abi.Struct) abi.Error {
+    const mine: ?abi.Struct = comptime if(Mine) |T| field.Describe(T).desc else null;
+    var buf: [256]u8 = undefined;
+    rt.setError(std.fmt.bufPrint(&buf, "{s}: {s} is {s} of {d} bytes in the caller, {s} of {d} bytes in the server", .{
+        name, side,
+        if(mine) |m| m.name.slice() else "nothing", if(mine) |m| m.size else 0,
+        if(theirs) |t| t.name.slice() else "nothing", if(theirs) |t| t.size else 0,
+    }) catch name ++ ": " ++ side ++ " does not match the server");
+    return error.TypeMismatch;
 }
 
 pub fn direct(rt: Rt, aid: anytype) abi.Error!Direct(@TypeOf(aid).Action) {
@@ -120,20 +132,20 @@ fn isPinned(comptime S: type) bool {
     return servers.Decls(S).pinned;
 }
 
-fn ActionOf(comptime S: type, comptime name: anytype) type {
+pub fn ActionOf(comptime S: type, comptime name: anytype) type {
     const tag = @tagName(name);
     const table = servers.Decls(S).actions;
     if(!@hasField(@TypeOf(table), tag)) @compileError("keel: `" ++ @typeName(S) ++ "` has no action `" ++ tag ++ "`");
     return @field(table, tag);
 }
 
-fn ArgOf(comptime A: type) type {
+pub fn ArgOf(comptime A: type) type {
     return if(A.Arg) |T| T else struct {};
 }
-fn RetOf(comptime A: type) type {
+pub fn RetOf(comptime A: type) type {
     return if(A.Ret) |T| T else void;
 }
-fn CallError(comptime A: type) type {
+pub fn CallError(comptime A: type) type {
     return if(A.ErrorSet) |E| abi.Error || E else abi.Error;
 }
 
