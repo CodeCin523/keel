@@ -31,6 +31,7 @@ const Ctx = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     keel: *std.Build.Module,
+    keel_server: *std.Build.Module,
     keel_host: *std.Build.Module,
     host_options: *std.Build.Step.Options,
     test_step: *std.Build.Step,
@@ -41,13 +42,19 @@ const Ctx = struct {
         const optimize = b.standardOptimizeOption(.{});
 
         // ######################################## //
-        // # MODULES                                # //
+        // # MODULES                              # //
         // ######################################## //
 
         const keel = b.addModule("keel", .{
             .root_source_file = b.path("src/keel/root.zig"),
             .target = target,
             .optimize = optimize,
+        });
+        const keel_server = b.addModule("keel_server", .{
+            .root_source_file = b.path("src/server/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{.name = "keel", .module = keel}},
         });
         const keel_host = b.addModule("keel_host", .{
             .root_source_file = b.path("src/host/root.zig"),
@@ -58,7 +65,7 @@ const Ctx = struct {
         });
 
         // ######################################## //
-        // # HOST OPTIONS                           # //
+        // # HOST OPTIONS                         # //
         // ######################################## //
 
         const host_options = b.addOptions();
@@ -68,7 +75,7 @@ const Ctx = struct {
         keel_host.addOptions("keel_host_options", host_options);
 
         // ######################################## //
-        // # HEADERS                                # //
+        // # HEADERS                              # //
         // ######################################## //
 
         b.addNamedLazyPath("include", b.path("include"));
@@ -79,6 +86,7 @@ const Ctx = struct {
             .target = target,
             .optimize = optimize,
             .keel = keel,
+            .keel_server = keel_server,
             .keel_host = keel_host,
             .host_options = host_options,
             .test_step = b.step("test", "Run every keel test"),
@@ -323,7 +331,7 @@ fn suites(ctx: Ctx, zig: ZigFixtures, options: *std.Build.Step.Options) void {
     const abi_h = b.addTranslateC(.{.root_source_file = b.path("include/keel/keel_abi.h"), .target = ctx.target, .optimize = ctx.optimize});
     const abi_check = ctx.module("src/keel/abi_check.zig", &.{.{.name = "keel_abi_h", .module = abi_h.createModule()}});
 
-    for ([_]*std.Build.Module{ctx.keel, ctx.keel_host, host_tests, abi_check}) |mod| {
+    for ([_]*std.Build.Module{ctx.keel, ctx.keel_server, ctx.keel_host, host_tests, abi_check}) |mod| {
         const t = b.addTest(.{.root_module = mod});
         ctx.test_step.dependOn(&b.addRunArtifact(t).step);
         ctx.check_step.dependOn(&t.step);
