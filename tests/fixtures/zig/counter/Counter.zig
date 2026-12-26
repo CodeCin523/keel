@@ -5,10 +5,11 @@ const options = @import("counter_options");
 const Counter = @This();
 
 // one image per reload rule the host tests check
-pub const Variant = enum { base, doubled, history, no_take, no_lifecycle, label_u64, pinned, cycle, copycat };
+pub const Variant = enum { base, doubled, history, no_take, no_lifecycle, label_u64, pinned, cycle, copycat, reserved_plugin, reserved_server };
 pub const variant = std.meta.stringToEnum(Variant, options.variant).?;
 
-pub const keel_name = "counter";
+// `Keel*` is keel's own: a plugin claiming it is refused when it registers the server
+pub const keel_name = if(variant == .reserved_server) "KeelIo" else "counter";
 pub const keel_version = keel.Version.init(0, 1, @intFromEnum(variant) + 1);
 pub const keel_flags: keel.ServerFlags = .{.pinned = variant == .pinned, .no_lifecycle = variant == .no_lifecycle};
 pub const keel_errors = .{error.Full, error.Empty};

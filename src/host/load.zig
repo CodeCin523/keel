@@ -4,6 +4,7 @@ const keel = @import("keel");
 const abi = keel.abi;
 const ir = @import("ir.zig");
 const builder = @import("builder.zig");
+const embedded = @import("embedded.zig");
 const DynLib = @import("DynLib.zig");
 const Host = @import("Host.zig");
 const Thread = Host.Thread;
@@ -151,6 +152,7 @@ fn open(host: *Host, dir_path: []const u8, cands: *std.ArrayList(Candidate)) !vo
         const build_fn = lib.lookup(abi.BuildFn, abi.export_symbol_build) orelse return error.MissingSymbol;
         if(!abi.Version.abi.satisfies(m.abi)) return error.Version;
         if(!m.name.isValid() or m.name.len == 0 or !m.dependencies.isValid()) return error.InvalidArg;
+        if(std.mem.eql(u8, m.name.slice(), embedded.reserved)) return refuse(f.name, embedded.reserved);
         for (m.dependencies.items()) |dep| {
             if(!dep.name.isValid() or dep.name.len == 0) return error.InvalidArg;
         }

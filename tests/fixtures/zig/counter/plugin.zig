@@ -3,7 +3,12 @@ const Counter = @import("counter");
 
 comptime {
     keel.exportPlugin(.{
-        .name = if(Counter.variant == .copycat) "copycat" else "counter",
+        // `keel` is the plugin of the host's own servers: a library claiming it is refused on load
+        .name = switch(Counter.variant) {
+            .copycat => "copycat",
+            .reserved_plugin => "keel",
+            else => "counter",
+        },
         .version = keel.Version.init(0, 1, 0),
         .servers = &.{Counter},
         .dependencies = if(Counter.variant == .cycle) &.{.{.name = .from("forwarder"), .want = keel.Version.init(0, 1, 0)}} else &.{},

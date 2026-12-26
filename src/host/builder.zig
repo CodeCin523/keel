@@ -2,6 +2,7 @@ const std = @import("std");
 const keel = @import("keel");
 const abi = keel.abi;
 const ir = @import("ir.zig");
+const embedded = @import("embedded.zig");
 const Host = @import("Host.zig");
 
 const safety = std.debug.runtime_safety;
@@ -20,6 +21,10 @@ fn registerServer(b: ?*const abi.Builder, manifest: ?*const abi.ServerManifest) 
 
     if(!m.name.isValid() or m.name.len == 0 or !m.actions.isValid() or !m.dependencies.isValid()) return .invalid_arg;
     if(m.flags.hasUnknown()) return .unsupported;
+    if(embedded.reservedServer(m.name.slice())) {
+        Host.Thread.setError(m.name.slice());
+        return .denied;
+    }
     if(m.state) |t| ir.validate(t) catch |e| return .fromError(e);
     if(m.state != null and m.state_default == null) return .invalid_arg;
     for (m.dependencies.items()) |dep| {

@@ -513,6 +513,25 @@ test "a plugin can't need another plugin's library" {
     try testing.expectEqualStrings("linked_user" ++ lib ++ ": liblinked_base" ++ lib, Host.Thread.lastError());
 }
 
+test "keel's own names are not an author's to take" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+
+    // `keel` is the plugin the host's own servers belong to, refused while the manifest is read
+    var named: Host = undefined;
+    try named.init(testing.allocator, threaded.io(), .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    try testing.expectError(error.Denied, named.build(options.counter_reserved_plugin_dir));
+    try testing.expectEqualStrings("counter" ++ lib ++ ": keel", Host.Thread.lastError());
+    named.deinit();
+
+    // `Keel*` is a server name of keel's, refused later, as the plugin registers it
+    var server: Host = undefined;
+    try server.init(testing.allocator, threaded.io(), .{.max_servers = 8, .max_actions = 32, .scratch_size = 4096});
+    defer server.deinit();
+    try testing.expectError(error.Denied, server.build(options.counter_reserved_server_dir));
+    try testing.expectEqualStrings("KeelIo", Host.Thread.lastError());
+}
+
 test "needs reads ELF, PE and Mach-O" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();

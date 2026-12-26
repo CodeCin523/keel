@@ -3,6 +3,7 @@ pub const DynLib = @import("DynLib.zig");
 
 test {
     _ = @import("builder.zig");
+    _ = @import("embedded.zig");
     _ = @import("DynLib.zig");
     _ = @import("Host.zig");
     _ = @import("ir.zig");

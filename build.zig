@@ -225,7 +225,7 @@ fn zigFixtures(ctx: Ctx, options: *std.Build.Step.Options) ZigFixtures {
     const zig_dir = b.addWriteFiles();
     var out: ZigFixtures = undefined;
 
-    for ([_][]const u8{"base", "doubled", "history", "no_take", "no_lifecycle", "label_u64", "pinned", "cycle", "copycat"}) |variant| {
+    for ([_][]const u8{"base", "doubled", "history", "no_take", "no_lifecycle", "label_u64", "pinned", "cycle", "copycat", "reserved_plugin", "reserved_server"}) |variant| {
         const counter_options = b.addOptions();
         counter_options.addOption([]const u8, "variant", variant);
         const types = ctx.module("tests/fixtures/zig/counter/Counter.zig", &.{.{.name = "counter_options", .module = counter_options.createModule()}});
