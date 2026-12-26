@@ -32,12 +32,14 @@ pub const Plugin = plugin.Plugin;
 pub const PluginOptions = plugin.PluginOptions;
 pub const exportPlugin = plugin.exportPlugin;
 
+// abi_check.zig is absent because it is not part of this module.
 test {
     _ = @import("abi.zig");
-    _ = @import("decls.zig");
-    _ = @import("field.zig");
     _ = @import("action.zig");
+    _ = @import("decls.zig");
     _ = @import("errors.zig");
-    _ = @import("server.zig");
+    _ = @import("field.zig");
     _ = @import("plugin.zig");
+    _ = @import("Runtime.zig");
+    _ = @import("server.zig");
 }
