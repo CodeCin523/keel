@@ -4,10 +4,11 @@ const keel = @import("keel");
 pub const Io = extern struct {
     pub const keel_name = "KeelIo";
     pub const keel_version = keel.Version.init(0, 1, 0);
-    pub const keel_actions = .{.init = keel.lifecycle(init, .{})};
+    pub const keel_actions = .{
+        .init = keel.lifecycle(init, .{}),
+        .host_io = keel.action(hostIo, .{}),
+    };
 
-    // the host's own Io, which the ABI cannot carry: a pointer and a vtable, so other languages see
-    // opaque bytes. `setup` fills it as the host registers the server, before anyone can look.
     io: keel.field.Opaque(std.Io) = .{.value = @splat(0)},
 
     pub fn setup(self: *Io, io: std.Io) void {
@@ -16,6 +17,18 @@ pub const Io = extern struct {
 
     // takes nothing yet: whoever starts KeelIo is the one who says where paths are rooted
     fn init(_: *Io) void {}
+
+    pub const HostIo = extern struct {
+        io: keel.field.Opaque(std.Io) = .{.value = @splat(0)},
+
+        pub fn unwrap(self: *const HostIo) std.Io {
+            return self.io.get().*;
+        }
+    };
+
+    fn hostIo(self: *const Io) HostIo {
+        return .{.io = self.io};
+    }
 };
 
 

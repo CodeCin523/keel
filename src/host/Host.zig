@@ -8,7 +8,10 @@ const runtime_ = @import("runtime.zig");
 
 const Host = @This();
 pub const Thread = @import("Thread.zig");
+pub const embedded = @import("embedded.zig");
 pub const build_options = @import("keel_host_options");
+// the servers built in, not the host
+pub const version = @import("keel_server").version;
 
 const safety = std.debug.runtime_safety;
 const thread_chunk = 64;
@@ -122,6 +125,12 @@ arena: std.heap.ArenaAllocator,
 // ################################################################################ //
 
 pub fn init(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
+    try host.initTables(gpa, io, options);
+    errdefer host.deinit();
+    try embedded.install(host);
+}
+
+fn initTables(host: *Host, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
     if(safety) std.debug.assert(instance == null and Thread.local.current == null);
     const actions = try gpa.alloc(ActionHot, options.max_actions);
     errdefer gpa.free(actions);

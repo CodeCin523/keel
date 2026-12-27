@@ -24,10 +24,16 @@ test "what the host will register is a well formed server" {
     try testing.expectEqualStrings("KeelIo", log.dependencies.items()[0].name.slice());
     for ([_]*const keel.abi.ServerManifest{io, log}) |m| {
         try testing.expect(!m.flags.no_lifecycle);
-        try testing.expectEqual(@as(u64, 1), m.actions.len);
         try testing.expectEqualStrings("init", m.actions.items()[0].name.slice());
         try testing.expect(m.actions.items()[0].flags.lifecycle);
     }
+
+    // KeelIo also hands out the host's Io, which only reads and is not part of starting it
+    try testing.expectEqual(@as(u64, 1), log.actions.len);
+    try testing.expectEqual(@as(u64, 2), io.actions.len);
+    const host_io = io.actions.items()[1];
+    try testing.expectEqualStrings("host_io", host_io.name.slice());
+    try testing.expect(host_io.flags.readonly and !host_io.flags.lifecycle);
 
     // both state shapes: KeelIo holds the host's Io, KeelLog is allocated nothing at all
     try testing.expectEqual(@as(u64, @sizeOf(Io)), io.state.?.size);

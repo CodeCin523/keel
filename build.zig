@@ -72,7 +72,14 @@ const Ctx = struct {
         host_options.addOption(bool, "multi_threaded", b.option(bool, "multi-threaded", "Other threads than main may call keel: server locks and the reload gate (default: true)") orelse true);
         host_options.addOption(bool, "hot_reload", b.option(bool, "hot-reload", "Host.patch and everything reloading needs (default: true)") orelse true);
         host_options.addOption(bool, "ir", b.option(bool, "ir", "call_ir and the IR conversions (default: true)") orelse true);
+        const server_io = b.option(bool, "server-io", "Build the KeelIo server into the host (default: true)") orelse true;
+        const server_log = b.option(bool, "server-log", "Build the KeelLog server into the host (default: true)") orelse true;
+        // a server whose dependency was left out could never be started
+        if(server_log and !server_io) std.debug.panic("keel: -Dserver-log needs -Dserver-io, KeelLog depends on KeelIo", .{});
+        host_options.addOption(bool, "server_io", server_io);
+        host_options.addOption(bool, "server_log", server_log);
         keel_host.addOptions("keel_host_options", host_options);
+        keel_host.addImport("keel_server", keel_server);
 
         // ######################################## //
         // # HEADERS                              # //
@@ -493,12 +500,18 @@ fn otherSystems(ctx: Ctx) void {
     for ([_][]const u8{"x86_64-windows", "aarch64-macos"}) |triple| {
         const target = b.resolveTargetQuery(std.Target.Query.parse(.{.arch_os_abi = triple}) catch unreachable);
         const keel = b.createModule(.{.root_source_file = b.path("src/keel/root.zig"), .target = target, .optimize = ctx.optimize});
+        const keel_server = b.createModule(.{
+            .root_source_file = b.path("src/server/root.zig"),
+            .target = target,
+            .optimize = ctx.optimize,
+            .imports = &.{.{.name = "keel", .module = keel}},
+        });
         const keel_host = b.createModule(.{
             .root_source_file = b.path("src/host/root.zig"),
             .target = target,
             .optimize = ctx.optimize,
             .link_libc = true,
-            .imports = &.{.{.name = "keel", .module = keel}},
+            .imports = &.{.{.name = "keel", .module = keel}, .{.name = "keel_server", .module = keel_server}},
         });
         keel_host.addOptions("keel_host_options", ctx.host_options);
         const with_keel: []const std.Build.Module.Import = &.{.{.name = "keel", .module = keel}};
