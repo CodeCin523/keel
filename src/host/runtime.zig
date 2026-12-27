@@ -152,6 +152,36 @@ fn safepoint(rt: ?*const abi.Runtime, min_delay_ns: u64) callconv(.c) abi.Outcom
 
 
 // ################################################################################ //
+// # REFUSALS                                                                     # //
+// ################################################################################ //
+
+fn failWith(what: abi.Name, outcome: abi.Outcome) abi.Outcome {
+    if(std.enums.tagName(abi.Outcome, outcome)) |why| Thread.setErrorPair(what.slice(), why) else Thread.setError(what.slice());
+    return outcome;
+}
+
+// A caller knows its own types and not the server's, so a mismatch reports the half it cannot see.
+fn failLayout(subject: []const u8, side: []const u8, mine: ?*const abi.Struct) abi.Outcome {
+    var buf: [256]u8 = undefined;
+    Thread.setError(std.fmt.bufPrint(&buf, "{s}: {s} is {s} of {d} bytes in the server", .{
+        subject, side,
+        if(mine) |s| s.name.slice() else "nothing",
+        if(mine) |s| s.size else 0,
+    }) catch subject);
+    return .type_mismatch;
+}
+
+fn failAction(host: *Host, action: abi.ActionId, side: []const u8, mine: ?*const abi.Struct) abi.Outcome {
+    var buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}.{s}", .{
+        host.getServerCold(action.server).manifest.name.slice(),
+        host.getActionCold(action).manifest.name.slice(),
+    }) catch host.getActionCold(action).manifest.name.slice();
+    return failLayout(path, side, mine);
+}
+
+
+// ################################################################################ //
 // # SERVERS                                                                      # //
 // ################################################################################ //
 
@@ -160,10 +190,11 @@ fn serverWrite(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructH
     if(safety) {
         if(out == null or !t.host.validServer(server)) return .invalid_arg;
     }
-    if(!t.host.getServerCold(server).manifest.flags.pinned) return .denied;
-    if(!t.host.reachable(t, server)) return .not_alive;
+    const cold = t.host.getServerCold(server);
+    if(!cold.manifest.flags.pinned) return failWith(cold.manifest.name, .denied);
+    if(!t.host.reachable(t, server)) return failWith(cold.manifest.name, .not_alive);
     const hot = t.host.getServer(server);
-    if(hot.state_hash != state) return .type_mismatch;
+    if(hot.state_hash != state) return failLayout(cold.manifest.name.slice(), "the state", cold.manifest.state);
 
     out.?.* = hot.state;
     return .ok;
@@ -173,10 +204,11 @@ fn serverRead(rt: ?*const abi.Runtime, server: abi.ServerId, state: abi.StructHa
     if(safety) {
         if(out == null or !t.host.validServer(server)) return .invalid_arg;
     }
-    if(!t.host.getServerCold(server).manifest.flags.pinned) return .denied;
-    if(!t.host.reachable(t, server)) return .not_alive;
+    const cold = t.host.getServerCold(server);
+    if(!cold.manifest.flags.pinned) return failWith(cold.manifest.name, .denied);
+    if(!t.host.reachable(t, server)) return failWith(cold.manifest.name, .not_alive);
     const hot = t.host.getServer(server);
-    if(hot.state_hash != state) return .type_mismatch;
+    if(hot.state_hash != state) return failLayout(cold.manifest.name.slice(), "the state", cold.manifest.state);
 
     out.?.* = hot.state;
     return .ok;
@@ -187,9 +219,12 @@ fn actionImpl(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.Struc
         if(out == null or !t.host.validAction(action)) return .invalid_arg;
     }
     const hot = t.host.getAction(action);
-    if(!t.host.getServerCold(hot.server).manifest.flags.pinned) return .denied;
-    if(!t.host.reachable(t, hot.server)) return .not_alive;
-    if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return .type_mismatch;
+    const scold = t.host.getServerCold(hot.server);
+    const acold = t.host.getActionCold(action);
+    if(!scold.manifest.flags.pinned) return failWith(scold.manifest.name, .denied);
+    if(!t.host.reachable(t, hot.server)) return failWith(scold.manifest.name, .not_alive);
+    if(hot.arg_hash != arg_hash) return failAction(t.host, action, "arg", acold.manifest.arg);
+    if(hot.ret_hash != ret_hash) return failAction(t.host, action, "ret", acold.manifest.ret);
 
     out.?.* = hot.func;
     return .ok;
@@ -206,11 +241,12 @@ fn enter(rt: ?*const abi.Runtime, server: abi.ServerId, write: bool) abi.Outcome
     if(safety) {
         if(!t.host.validServer(server)) return .invalid_arg;
     }
-    if(!t.host.reachable(t, server)) return .not_alive;
+    const name = t.host.getServerCold(server).manifest.name;
+    if(!t.host.reachable(t, server)) return failWith(name, .not_alive);
     return switch(t.enterServer(server, write)) {
         .ok, .reloaded => .ok,
-        .denied => .denied,
-        .capacity => .capacity,
+        .denied => failWith(name, .denied),
+        .capacity => failWith(name, .capacity),
     };
 }
 fn serverLeave(rt: ?*const abi.Runtime, server: abi.ServerId) callconv(.c) abi.Outcome {
@@ -240,9 +276,10 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
     while(true) {
         const acold = host.getActionCold(action);
         const scold = host.getServerCold(action.server);
-        if(!acold.manifest.flags.lifecycle) return Thread.fail(.denied);
-        if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return Thread.fail(.type_mismatch);
-        if(acold.manifest.flags.main_thread and t != host.main) return Thread.fail(.wrong_thread);
+        if(!acold.manifest.flags.lifecycle) return failWith(acold.manifest.name, .denied);
+        if(hot.arg_hash != arg_hash) return failAction(host, action, "arg", acold.manifest.arg);
+        if(hot.ret_hash != ret_hash) return failAction(host, action, "ret", acold.manifest.ret);
+        if(acold.manifest.flags.main_thread and t != host.main) return failWith(acold.manifest.name, .wrong_thread);
 
         for (scold.manifest.dependencies.items()) |dep| {
             const sid = host.server_ids.get(dep.name.slice()) orelse {
@@ -263,8 +300,8 @@ fn callLifecycle(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.St
         switch(t.enterServer(action.server, true)) {
             .ok => break,
             .reloaded => t.leaveServer(action.server),
-            .denied => return Thread.fail(.denied),
-            .capacity => return Thread.fail(.capacity),
+            .denied => return failWith(scold.manifest.name, .denied),
+            .capacity => return failWith(scold.manifest.name, .capacity),
         }
     }
     const initializer = &host.guards[@intFromEnum(action.server)].initializer;
@@ -288,16 +325,19 @@ fn callPtr(rt: ?*const abi.Runtime, action: abi.ActionId, arg_hash: abi.StructHa
     }
     const hot = host.getAction(action);
     while(true) {
-        if(hot.arg_hash != arg_hash or hot.ret_hash != ret_hash) return Thread.fail(.type_mismatch);
-        if(hot.flags.lifecycle) return Thread.fail(.denied);
-        if(hot.flags.main_thread and t != host.main) return Thread.fail(.wrong_thread);
-        if(!host.reachable(t, action.server)) return Thread.fail(.not_alive);
+        const acold = host.getActionCold(action);
+        const scold = host.getServerCold(action.server);
+        if(hot.arg_hash != arg_hash) return failAction(host, action, "arg", acold.manifest.arg);
+        if(hot.ret_hash != ret_hash) return failAction(host, action, "ret", acold.manifest.ret);
+        if(hot.flags.lifecycle) return failWith(acold.manifest.name, .denied);
+        if(hot.flags.main_thread and t != host.main) return failWith(acold.manifest.name, .wrong_thread);
+        if(!host.reachable(t, action.server)) return failWith(scold.manifest.name, .not_alive);
 
         switch(t.enterServer(action.server, !hot.flags.readonly)) {
             .ok => break,
             .reloaded => t.leaveServer(action.server),
-            .denied => return Thread.fail(.denied),
-            .capacity => return Thread.fail(.capacity),
+            .denied => return failWith(scold.manifest.name, .denied),
+            .capacity => return failWith(scold.manifest.name, .capacity),
         }
     }
     const mark = t.mark();
@@ -325,9 +365,10 @@ fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgLi
     var mark: u64 = top;
     while(true) {
         const cold = host.getActionCold(action);
-        if(cold.manifest.flags.lifecycle) return Thread.fail(.denied);
-        if(cold.manifest.flags.main_thread and t != host.main) return Thread.fail(.wrong_thread);
-        if(!host.reachable(t, action.server)) return Thread.fail(.not_alive);
+        const server = host.getServerCold(action.server).manifest.name;
+        if(cold.manifest.flags.lifecycle) return failWith(cold.manifest.name, .denied);
+        if(cold.manifest.flags.main_thread and t != host.main) return failWith(cold.manifest.name, .wrong_thread);
+        if(!host.reachable(t, action.server)) return failWith(server, .not_alive);
 
         ret = null;
         ret_layout = cold.manifest.ret;
@@ -356,11 +397,11 @@ fn callIr(rt: ?*const abi.Runtime, action: abi.ActionId, args: ?*const abi.ArgLi
             .reloaded => t.leaveServer(action.server),
             .denied => {
                 t.restore(top);
-                return Thread.fail(.denied);
+                return failWith(server, .denied);
             },
             .capacity => {
                 t.restore(top);
-                return Thread.fail(.capacity);
+                return failWith(server, .capacity);
             },
         }
         t.restore(top);

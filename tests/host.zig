@@ -83,14 +83,19 @@ test "typed runtime" {
 
     try testing.expectError(error.Full, rt.call(add, .{.amount = 1000}));
     try testing.expectEqualStrings("Full", rt.lastError());
+    // the host knows what the server has, not what the caller brought, so it reports its own half
+    var expected: [256]u8 = undefined;
     try testing.expectEqual(abi.Outcome.type_mismatch, rt.raw.call_ptr(rt.raw, add.id, .none, null, .none, null));
-    try testing.expectEqualStrings("type_mismatch", rt.lastError());
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "counter.add: arg is {s} of {d} bytes in the server",
+        .{@typeName(Counter.Amount), @sizeOf(Counter.Amount)}), rt.lastError());
     _ = try rt.call(peek, .{});
     try testing.expectEqualStrings("", rt.lastError());
 
     const forwarder = try rt.server(Forwarder);
     const relay = try rt.action(forwarder, .relay);
     try testing.expectError(error.NotAlive, rt.call(relay, .{.amount = 2}));
+    // and which server was not alive, rather than only that one was not
+    try testing.expectEqualStrings("forwarder: not_alive", rt.lastError());
     try rt.lifecycle(try rt.action(forwarder, .init), .{});
     try testing.expectEqual(@as(i64, 18), (try rt.call(relay, .{.amount = 2})).total);
     try testing.expectError(error.Full, rt.call(relay, .{.amount = 1000}));
