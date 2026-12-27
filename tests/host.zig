@@ -3,9 +3,9 @@ const keel = @import("keel");
 const abi = keel.abi;
 const Host = @import("keel_host").Host;
 const DynLib = @import("keel_host").DynLib;
-const Counter = @import("counter");
-const Forwarder = @import("forwarder");
-const Math = @import("math");
+const Counter = @import("counter").Counter;
+const Forwarder = @import("forwarder").Forwarder;
+const Math = @import("math").Math;
 const options = @import("options");
 
 const testing = std.testing;

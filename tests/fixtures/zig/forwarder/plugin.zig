@@ -1,5 +1,5 @@
 const keel = @import("keel");
-const Forwarder = @import("forwarder");
+const Forwarder = @import("forwarder").Forwarder;
 
 comptime {
     keel.exportPlugin(.{

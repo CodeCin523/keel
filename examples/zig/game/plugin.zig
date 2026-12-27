@@ -1,5 +1,5 @@
 const keel = @import("keel");
-const Game = @import("game");
+const Game = @import("game").Game;
 
 comptime {
     keel.exportPlugin(.{

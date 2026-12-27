@@ -96,6 +96,9 @@ pub fn Text(comptime n: usize) type {
 
 pub fn Describe(comptime T: type) type {
     if(!isPlainStruct(T)) @compileError("keel: `" ++ @typeName(T) ++ "` is not a plain struct, put it inside a field of one");
+    if(@typeInfo(T).@"struct".layout != .@"extern") @compileError("keel: `" ++ @typeName(T) ++ "` must be an `extern struct`: " ++
+        "keel describes where its fields sit, and a plain struct's offsets are the compiler's to choose, so no other language could mirror them. " ++
+        "A file's own struct is always a plain one, so a server written as `const S = @This()` has to become a named `extern struct` instead.");
 
     return struct {
         pub const fields: []const abi.Field = collect(T, "", 0);
@@ -130,6 +133,9 @@ fn collect(comptime T: type, comptime prefix: []const u8, comptime base: u64) []
         } else if(map(F)) |m| {
             out = out ++ [_]abi.Field{.{.name = .from(path), .offset = offset, .size = m.size, .count = m.count, .kind = m.kind, .shape = m.shape}};
         } else if(@typeInfo(F) == .@"struct" and !@typeInfo(F).@"struct".is_tuple) {
+            // the root is checked in `Describe`; nesting is where reordering actually bites
+            if(@typeInfo(F).@"struct".layout != .@"extern") @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++
+                "` is `" ++ @typeName(F) ++ "`, which must be an `extern struct` for keel to describe where its fields sit");
             out = out ++ collect(F, path ++ ".", offset);
         } else if(@typeInfo(F) == .pointer and @typeInfo(F).pointer.size != .slice) {
             @compileError("keel: field `" ++ path ++ "` of `" ++ @typeName(T) ++ "` is a pointer, which may be null once it crosses keel, " ++
@@ -256,12 +262,12 @@ fn element(comptime E: type) Mapping {
 
 const testing = std.testing;
 
-const Vec = struct { x: f32 = 0, y: f32 = 0 };
+const Vec = extern struct { x: f32 = 0, y: f32 = 0 };
 const Mode = enum(u8) { a, b, _ };
 const anchor: u32 = 0;
 const Flags = packed struct(u16) { on: bool = false, _pad: u15 = 0 };
 
-const Sample = struct {
+const Sample = extern struct {
     flag: bool = false,
     count: u32 = 0,
     delta: i16 = 0,

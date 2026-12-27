@@ -1,5 +1,5 @@
 const keel = @import("keel");
-const Clock = @import("clock");
+const Clock = @import("clock").Clock;
 
 comptime {
     keel.exportPlugin(.{

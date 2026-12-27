@@ -2,15 +2,15 @@ const std = @import("std");
 const keel = @import("keel");
 const abi = keel.abi;
 const Host = @import("keel_host").Host;
-const Counter = @import("counter");
+const Counter = @import("counter").Counter;
 const options = @import("options");
 
 const testing = std.testing;
 
 test "a plugin written against keel_abi.h" {
-    const Amount = struct { amount: i64 = 1 };
-    const Total = struct { total: i64 = 0 };
-    const Patches = struct { patches: u32 = 0 };
+    const Amount = extern struct { amount: i64 = 1 };
+    const Total = extern struct { total: i64 = 0 };
+    const Patches = extern struct { patches: u32 = 0 };
     const amount = keel.field.Describe(Amount).hash;
     const total = keel.field.Describe(Total).hash;
     const user_full: abi.Outcome = @enumFromInt(abi.Outcome.user_base + 1);
@@ -122,10 +122,10 @@ fn expectMirror(rt: keel.Runtime, mirror: abi.ActionId) !void {
 }
 
 test "a C plugin written with keel.h" {
-    const Amount = struct { amount: i64 = 1 };
-    const Total = struct { total: i64 = 0 };
-    const Patches = struct { patches: u32 = 0 };
-    const Frame = struct { frame: u64 = 0 };
+    const Amount = extern struct { amount: i64 = 1 };
+    const Total = extern struct { total: i64 = 0 };
+    const Patches = extern struct { patches: u32 = 0 };
+    const Frame = extern struct { frame: u64 = 0 };
     const amount = keel.field.Describe(Amount).hash;
     const total = keel.field.Describe(Total).hash;
     const full: abi.Outcome = @enumFromInt(abi.Outcome.user_base + 1);
@@ -181,10 +181,10 @@ test "a C plugin written with keel.h" {
 }
 
 test "a C++ plugin written with keel.hpp" {
-    const Amount = struct { amount: i64 = 1 };
-    const Total = struct { total: i64 = 0 };
-    const Patches = struct { patches: u32 = 0 };
-    const Frame = struct { frame: u64 = 0 };
+    const Amount = extern struct { amount: i64 = 1 };
+    const Total = extern struct { total: i64 = 0 };
+    const Patches = extern struct { patches: u32 = 0 };
+    const Frame = extern struct { frame: u64 = 0 };
     const amount = keel.field.Describe(Amount).hash;
     const total = keel.field.Describe(Total).hash;
     const full: abi.Outcome = @enumFromInt(abi.Outcome.user_base + 1);

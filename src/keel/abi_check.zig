@@ -189,9 +189,9 @@ fn upper(comptime name: []const u8) []const u8 {
 
 const testing = std.testing;
 
-const Vec = struct { x: f32 = 0, y: f32 = 0 };
+const Vec = extern struct { x: f32 = 0, y: f32 = 0 };
 const Mode = enum(u8) { a, b, _ };
-const Sample = struct {
+const Sample = extern struct {
     flag: bool = false,
     count: u32 = 0,
     ratio: f64 = 0,
@@ -207,7 +207,7 @@ const Sample = struct {
 };
 
 test "keel_struct_hash matches StructHash.of" {
-    inline for (.{Sample, Vec, struct { amount: i64 = 1 }}) |T| {
+    inline for (.{Sample, Vec, extern struct { amount: i64 = 1 }}) |T| {
         const desc = &keel.field.Describe(T).desc;
         try testing.expectEqual(@intFromEnum(abi.StructHash.of(desc)), c.keel_struct_hash(@ptrCast(desc))._h);
     }

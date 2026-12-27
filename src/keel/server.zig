@@ -200,7 +200,7 @@ fn PatchHook(comptime S: type, comptime f: anytype) type {
 const testing = std.testing;
 const errors = errors_;
 
-const Counter = struct {
+const Counter = extern struct {
     pub const keel_name = "counter";
     pub const keel_version = abi.Version.init(0, 1, 0);
     pub const keel_errors = .{error.Full};
@@ -213,8 +213,8 @@ const Counter = struct {
 
     total: i64 = 0,
 
-    pub const AddArgs = struct { amount: i64 = 1 };
-    pub const Total = struct { total: i64 = 0 };
+    pub const AddArgs = extern struct { amount: i64 = 1 };
+    pub const Total = extern struct { total: i64 = 0 };
 
     fn init(c: *Counter) void {
         c.total = 0;
@@ -230,7 +230,7 @@ const Counter = struct {
     }
 };
 
-const Watcher = struct {
+const Watcher = extern struct {
     pub const keel_name = "watcher";
     pub const keel_version = abi.Version.init(0, 2, 0);
     pub const keel_dependencies = .{Counter, .{"audio", abi.Version.init(0, 1, 0)}};

@@ -1,8 +1,8 @@
 const std = @import("std");
 const keel = @import("keel");
 const Host = @import("keel_host").Host;
-const Clock = @import("clock");
-const Game = @import("game");
+const Clock = @import("clock").Clock;
+const Game = @import("game").Game;
 
 // A frame loop over the example plugins. While it runs, edit a plugin and `zig build plugins`:
 // the app sees the library change and reloads it, states and all.
